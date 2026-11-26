@@ -1,4 +1,4 @@
-# Raksha Wardens — Secret Wards Privacy Firewall
+# Secret Wards — Privacy Firewall
 
 Offline, CPU-only, LLM-free privacy engineering pipeline for **Yugaantar DevForge Track 3 ("Secret Wards")**. It ingests messy, multi-hospital healthcare exports across **English, Devanagari Hindi, and Hinglish**, scrubs personal data from content and hidden channels, links fragmented patient identities across scripts and facilities without false merges, preserves clinical utility, and defends against re-identification attacks.
 
