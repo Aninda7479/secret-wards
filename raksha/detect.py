@@ -9,7 +9,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .context import CLINICAL_AND_COMMON_WORDS, find_protected_spans, overlaps_protected
+from .context import (
+    CLINICAL_AND_COMMON_WORDS,
+    _FACILITY_DEVA_RE,
+    _FACILITY_RE,
+    find_protected_spans,
+    overlaps_protected,
+)
 from .ingest import IngestedFile
 from .ner_model import ClassicalNameClassifier
 from .scripts import (
@@ -44,12 +50,16 @@ _PHONE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# MRN / UHID / IPD / Reg formats (anchored + structured prefix-digit patterns)
+# MRN / UHID / IPD / Reg formats (generic medical keywords + unseen uppercase hospital-prefix codes)
 _MRN_CODE_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?:(?:SNJ|JJH|ASS|DHH|UHID|IPD|MRN|ADM|PAT|CR|REG)[-/]?(?:\d{2,4}[-/])*\d{3,10}"
-    r"|[A-Z]{2,5}[-/]\d{2,4}[-/]\d{4,10}"
-    r"|IP[-/]\d{2}[-/]\d{4,8})\b",
-    re.IGNORECASE,
+    r"(?<![A-Za-z0-9-])(?:"
+    r"(?i:UHID|IPD|MRN|ADM|PAT|CR|REG|EMR)[-/]?(?:\d{2,4}[-/])*\d{3,10}"
+    r"|(?i:IP)[-/]\d{2}[-/]\d{4,8}"
+    r"|(?!(?:BL|OPD|POL|INS|TPA|CGHS|ESIC|PMJAY|ICD|LOINC|SNOMED)[-/])"
+    r"(?:[A-Z]{2,5}(?:[-/]\d{2,4})?[-/]\d{5,10}"
+    r"|[A-Z]{2,5}(?:19|20)\d{2}[-/]\d{4,10}"
+    r"|[A-Z]{2,5}[-/]\d{2,4}[-/]\d{4,10})"
+    r")\b",
 )
 _MRN_ANCHORED_RE = re.compile(
     r"(?:UHID|MRN|IPD(?:\s*No\.?)?|Reg(?:\.?\s*No\.?)?|Patient\s*(?:ID|Ref)|"
@@ -121,9 +131,18 @@ _DEVA_NAME_SEQ = r"[\u0900-\u097f]+(?:[ \t]+[\u0900-\u097f]+){0,3}"
 
 _PATIENT_LABEL_LATIN_RE = re.compile(
     rf"(?:Patient(?:'s)?\s*Name|Pt\.?\s*Name|Full\s*Name|(?<![A-Za-z])Name|Report\s+of|"
-    rf"OPD\s+note\s+for|Note\s+for|Referral|called\s+by|witnessed\s+by|raised\s+by)\s*[:\-]?\s*"
+    rf"OPD\s+note\s+for|Note\s+for|Referral)\s*[:\-]?\s*"
     rf"({_LATIN_NAME_SEQ})",
     re.IGNORECASE,
+)
+# Caller / witness / ticket-raiser mentions: redacted in Pass 2, never treated as patient linkage identity
+_MENTION_LABEL_LATIN_RE = re.compile(
+    rf"(?:called\s+by|witnessed\s+by|raised\s+by|reported\s+by|forwarded\s+by)\s*[:\-]?\s*"
+    rf"({_LATIN_NAME_SEQ})",
+    re.IGNORECASE,
+)
+_VISITOR_LINE_RE = re.compile(
+    r"(?im)^\d{1,2}:\d{2}\s*-\s*([A-Z][A-Za-z.'-]+(?:[ \t]+[A-Z][A-Za-z.'-]+){0,3})\s*\(\s*(?:attendant|visitor|relative)",
 )
 _PATIENT_LABEL_DEVA_RE = re.compile(
     rf"(?:मरीज़\s*का\s*नाम|रोगी\s*का\s*नाम|(?<!का\s)नाम)\s*[:\-]?\s*({_DEVA_NAME_SEQ})",
@@ -216,14 +235,18 @@ def parse_date_hint(val: str, mdy_hint: bool = False) -> tuple[dt.date | None, s
             y += 2000 if y <= 50 else 1900
         if a > 12:
             day, mon = a, b
+            order = "dmy"
         elif b > 12:
             mon, day = a, b
+            order = "mdy"
         elif mdy_hint:
             mon, day = a, b
+            order = "mdy"
         else:
             day, mon = a, b
+            order = "dmy"
         try:
-            tag = f"{'mdy' if mdy_hint and a <= 12 and b <= 12 else 'dmy'}:{sep}:{'2' if two_digit else '4'}"
+            tag = f"{order}:{sep}:{'2' if two_digit else '4'}"
             return dt.date(y, mon, day), tag
         except ValueError:
             return None, ""
@@ -272,12 +295,12 @@ def classify_field_name(name: str) -> str | None:
         "drug", "strength", "form", "category", "schedule", "test", "loinc", "unit",
         "ref_range", "reference_range", "result", "value", "diagnosis", "procedure",
         "package", "package_code", "amount", "amount_inr", "status", "department",
-        "doctor", "ref_doctor", "referred_by", "hospital", "ward", "wards", "vitals",
+        "doctor", "ref_doctor", "referred_by", "hospital", "ward", "vitals",
         "rx", "complaints", "history", "system", "resource_type", "resourcetype",
         "code", "display", "clinical_status", "clinicalstatus", "intent", "authored_on",
         "lab", "report_type", "export", "type", "title", "week", "beds", "occupied",
-        "dengue_cases", "trip", "from", "to", "schema", "exported_at", "generated_at",
-        "generated", "visits", "results", "panels", "facility",
+        "from", "to", "schema", "exported_at", "generated_at",
+        "generated", "visits", "results", "facility",
     }:
         return "CLINICAL"
 
@@ -293,7 +316,7 @@ def classify_field_name(name: str) -> str | None:
         return "INSURANCE_ID"
     if k_clean in {
         "uhid", "mrn", "ipd", "ipd_no", "patient_id", "patientid", "patient_ref",
-        "reg_no", "regno", "reg_id", "regid", "beneficiary_id", "hospital_uhid", "by_uhid",
+        "reg_no", "regno", "reg_id", "regid", "beneficiary_id", "hospital_uhid",
     }:
         return "MRN"
     if any(w in k_clean for w in ("mobile", "phone", "callback", "contact", "tel", "cell")):
@@ -312,7 +335,7 @@ def classify_field_name(name: str) -> str | None:
         return "RELATION"
     if k_clean in {
         "patient_name", "patient_s_name", "pt_name", "naam", "full_name", "beneficiary_name",
-        "first_name", "firstname", "last_name", "lastname", "local", "by_name",
+        "first_name", "firstname", "last_name", "lastname",
     } or ("patient" in k_clean and "name" in k_clean) or ("beneficiary" in k_clean and "name" in k_clean):
         return "PATIENT_NAME"
     k_words = set(k_clean.split("_"))
@@ -320,6 +343,12 @@ def classify_field_name(name: str) -> str | None:
         w in k_clean for w in ("relative", "guardian", "father", "mother", "husband", "spouse")
     ):
         return "RELATIVE_NAME"
+    if any(w in k_clean for w in ("source_path", "exported_by", "file_path")):
+        return "METADATA_PATH"
+    if k_clean in {"reviewed_by", "treated_by", "examined_by", "ordered_by", "prescribed_by"}:
+        return None
+    if k_clean.endswith("_by") or k_clean in {"caller", "witness", "reporter", "attendant"}:
+        return "MENTIONED_NAME"
     if k_clean in {"name"}:
         return "NAME_GENERIC"
     if any(w in k_clean for w in ("village", "gaon", "gram", "city")):
@@ -332,8 +361,6 @@ def classify_field_name(name: str) -> str | None:
         return "PIN"
     if any(w in k_clean for w in ("address", "street", "pata", "mohalla", "landmark")):
         return "ADDRESS"
-    if any(w in k_clean for w in ("source_path", "exported_by", "file_path")):
-        return "METADATA_PATH"
     if any(w in k_clean for w in ("date", "registered", "collected", "reported")):
         return "DATE"
     return None
@@ -371,20 +398,25 @@ def infer_column_roles_from_values(header: list[str], body: list[list[str]]) -> 
     return roles
 
 
-def detect_mdy_preference(values: list[str], header_hint: str = "") -> bool:
+def count_mdy_dmy_votes(values: list[str], header_hint: str = "") -> tuple[int, int]:
+    """Return (mdy_votes, dmy_votes) from unambiguous DD/MM vs MM/DD tokens + admission/discharge pairs."""
     if "MM/DD" in header_hint.upper() or "MDY" in header_hint.upper():
-        return True
+        return (10, 0)
     dmy_evidence = 0
     mdy_evidence = 0
     for v in values:
-        m = re.search(r"\b(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})\b", fold_digits(v))
-        if m:
+        for m in re.finditer(r"\b(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})\b", fold_digits(v)):
             a, b = int(m.group(1)), int(m.group(3))
-            if a > 12:
+            if 1 <= b <= 12 and 12 < a <= 31:
                 dmy_evidence += 1
-            elif b > 12:
+            elif 1 <= a <= 12 and 12 < b <= 31:
                 mdy_evidence += 1
-    return mdy_evidence > dmy_evidence
+    return mdy_evidence, dmy_evidence
+
+
+def detect_mdy_preference(values: list[str], header_hint: str = "") -> bool:
+    mdy_v, dmy_v = count_mdy_dmy_votes(values, header_hint)
+    return mdy_v > dmy_v
 
 
 # --------------------------------------------------------------------------- Record Evidence & Dataset Lexicon
@@ -402,11 +434,13 @@ class RecordEvidence:
     insurance_ids: set[str] = field(default_factory=set)
     patient_names: list[str] = field(default_factory=list)
     relative_names: list[str] = field(default_factory=list)
+    mentioned_names: list[str] = field(default_factory=list)
     dobs: set[dt.date] = field(default_factory=set)
     ages: list[int] = field(default_factory=list)
     genders: set[str] = field(default_factory=set)
     villages: list[str] = field(default_factory=list)
     districts: list[str] = field(default_factory=list)
+    tehsils: list[str] = field(default_factory=list)
     clinical_tags: set[str] = field(default_factory=set)
     raw_dates: list[dt.date] = field(default_factory=list)
     mdy_hint: bool = False
@@ -415,12 +449,15 @@ class RecordEvidence:
 
 @dataclass
 class DatasetLexicon:
-    """Run-scoped names & villages harvested strictly from the current input dataset."""
+    """Run-scoped names & geography harvested strictly from the current input dataset."""
     full_names_norm: set[str] = field(default_factory=set)
     full_names_deva: set[str] = field(default_factory=set)
     given_names_norm: set[str] = field(default_factory=set)
     villages_norm: set[str] = field(default_factory=set)
     villages_deva: set[str] = field(default_factory=set)
+    districts_norm: set[str] = field(default_factory=set)
+    districts_deva: set[str] = field(default_factory=set)
+    tehsils_norm: set[str] = field(default_factory=set)
     mrns: set[str] = field(default_factory=set)
     phones: set[str] = field(default_factory=set)
 
@@ -520,6 +557,16 @@ def extract_text_evidence(text: str, ev: RecordEvidence, mdy_hint: bool = False)
             nm = _clean_captured_name(m.group(1))
             if nm:
                 ev.patient_names.append(nm)
+    for m in _MENTION_LABEL_LATIN_RE.finditer(text):
+        if not overlaps_protected(m.start(1), m.end(1), protected):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                ev.mentioned_names.append(nm)
+    for m in _VISITOR_LINE_RE.finditer(text):
+        if not overlaps_protected(m.start(1), m.end(1), protected):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                ev.mentioned_names.append(nm)
     for m in _PATIENT_LABEL_DEVA_RE.finditer(text):
         if not overlaps_protected(m.start(1), m.end(1), protected):
             nm = _clean_captured_name(m.group(1))
@@ -591,6 +638,23 @@ def extract_text_evidence(text: str, ev: RecordEvidence, mdy_hint: bool = False)
         ev.villages.append(_clean_captured_name(m.group(1)))
     for m in _VILLAGE_DEVA_RE.finditer(text):
         ev.villages.append(_clean_captured_name(m.group(1)))
+    for m in _TEHSIL_LATIN_RE.finditer(text):
+        t_val = re.sub(r"^(?:Tehsil|Taluka|Block)\s*[:\-]?\s*", "", m.group(0), flags=re.I).strip()
+        if t_val:
+            ev.tehsils.append(t_val)
+    for m in _TEHSIL_DEVA_RE.finditer(text):
+        t_val = re.sub(r"^तहसील\s*[:\-]?\s*", "", m.group(0)).strip()
+        if t_val:
+            ev.tehsils.append(t_val)
+    for m in re.finditer(
+        r"(?:\bDistt?\.?\s*[:\-]?\s*|\bDistrict\s*[:\-]?\s*|जिला\s*[:\-]?\s*)"
+        r"([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)?|[\u0900-\u097f]+)",
+        text,
+        re.IGNORECASE,
+    ):
+        d_val = m.group(1).strip()
+        if d_val:
+            ev.districts.append(d_val)
 
     # Relation gender hints anywhere in text
     if re.search(r"\b(?:W/o|D/o)\b", text, re.I):
@@ -603,31 +667,205 @@ def _extract_clinical_tags_from_text(text: str, ev: RecordEvidence) -> None:
     # ICD-10 codes (e.g. A01.0, E11.9, B55.0, A82.9)
     for m in re.finditer(r"\b([A-TV-Z]\d{2}(?:\.\d{1,2})?)\b", text):
         ev.clinical_tags.add(f"icd:{m.group(1)}")
-    # Known rare procedure/condition markers
-    for m in re.finditer(
-        r"\b(Whipple procedure|Deep brain stimulation|Visceral leishmaniasis|kala-azar|Rabies|"
-        r"Appendicectomy|Caesarean section|Cataract surgery|Haemodialysis|Inguinal hernia repair|"
-        r"Laparoscopic cholecystectomy)\b",
-        text,
-        re.IGNORECASE,
-    ):
-        ev.clinical_tags.add(f"proc:{m.group(1).lower()}")
+    # Structural diagnosis / procedure lines (generalizes rare-condition QI protection to any condition/procedure)
+    for m in re.finditer(r"(?im)^[ \t]*(?:Diagnosis|Procedure|Condition|निदान|Treated for)\s*[:\-]?\s*([^\n]+)", text):
+        raw_clause = m.group(1)
+        for seg in re.split(r"[;.|।]", raw_clause):
+            cleaned = re.sub(r"\([A-Z]\d{2}(?:\.\d{1,2})?\)", "", seg).strip()
+            norm_c = normalize_for_match(transliterate_to_latin(cleaned)) if has_devanagari(cleaned) else normalize_for_match(cleaned)
+            if 4 <= len(norm_c) <= 80:
+                ev.clinical_tags.add(f"cond:{norm_c}")
 
 
-def extract_record_evidences(ingested: IngestedFile) -> list[RecordEvidence]:
+_GENERIC_FILE_PREFIXES = frozenset({
+    "rx", "ds", "note", "notes", "nursing", "discharge", "summary", "report",
+    "patient", "patients", "visits", "opd", "ipd", "lab", "claims", "claim",
+    "visitor", "log", "readme", "bulk", "export", "scanned", "corrupt",
+    "mislabeled", "empty", "deep", "truncated", "bundle", "hl7", "photo",
+    "helpdesk", "ambulance", "ward", "drug", "dengue",
+})
+_GENERIC_MRN_PREFIXES = frozenset({"UHID", "IPD", "MRN", "PAT", "CR", "REG", "EMR", "OPD"})
+
+
+def _extract_origin_keys(ingested: IngestedFile) -> tuple[str | None, set[str], str | None, str]:
+    """Extract dataset-agnostic origin keys (facility name, non-generic MRN prefixes, filename stem prefix, date sep)."""
+    text = ingested.text or ""
+    facility: str | None = None
+    if isinstance(ingested.data, dict):
+        for fk in ("hospital", "facility"):
+            if isinstance(ingested.data.get(fk), str) and ingested.data[fk].strip():
+                facility = normalize_for_match(ingested.data[fk])
+                break
+        meta = ingested.data.get("_export_meta")
+        if not facility and isinstance(meta, dict) and isinstance(meta.get("hospital"), str):
+            facility = normalize_for_match(meta["hospital"])
+    if not facility and text:
+        m = _FACILITY_RE.search(text)
+        if m:
+            fac = re.sub(r"\s*\([^)]*\)$", "", m.group(0)).strip()
+            facility = normalize_for_match(fac)
+        else:
+            md = _FACILITY_DEVA_RE.search(text)
+            if md:
+                facility = normalize_for_match(transliterate_to_latin(md.group(0)))
+
+    mrn_prefixes: set[str] = set()
+    stem = Path(ingested.rel_path).stem
+    for src in (text[:2000], stem):
+        for mm in _MRN_CODE_RE.finditer(fold_digits(src)):
+            pm = re.match(r"^([A-Za-z]{2,5})", mm.group(0))
+            if pm:
+                p_up = pm.group(1).upper()
+                if p_up not in _GENERIC_MRN_PREFIXES:
+                    mrn_prefixes.add(p_up)
+
+    sys_prefix: str | None = None
+    for tok in re.split(r"[^A-Za-z]+", stem.lower()):
+        if len(tok) >= 3 and tok not in _GENERIC_FILE_PREFIXES:
+            sys_prefix = tok
+            break
+
+    # Primary date delimiter used inside the file ('/' vs '-')
+    slash_n = len(re.findall(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b", fold_digits(text[:4000])))
+    dash_n = len(re.findall(r"\b\d{1,2}-\d{1,2}-\d{2,4}\b", fold_digits(text[:4000])))
+    sep = "/" if slash_n >= dash_n else "-"
+    return facility, mrn_prefixes, sys_prefix, sep
+
+
+def _chronological_pair_votes(text: str) -> tuple[int, int]:
+    """Check Admission vs Discharge date pairs chronologically to break ambiguous <=12 day/month ties."""
+    adm_m = re.search(r"(?:Admission|Admitted|भर्ती[^:\n]*)\s*[:\-]?\s*(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})", fold_digits(text), re.I)
+    dis_m = re.search(r"(?:Discharge|Discharged|छुट्टी[^:\n]*)\s*[:\-]?\s*(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})", fold_digits(text), re.I)
+    if not (adm_m and dis_m):
+        return (0, 0)
+    d_adm_dmy, _ = parse_date_hint(adm_m.group(0).split()[-1], mdy_hint=False)
+    d_dis_dmy, _ = parse_date_hint(dis_m.group(0).split()[-1], mdy_hint=False)
+    d_adm_mdy, _ = parse_date_hint(adm_m.group(0).split()[-1], mdy_hint=True)
+    d_dis_mdy, _ = parse_date_hint(dis_m.group(0).split()[-1], mdy_hint=True)
+    dmy_ok = bool(d_adm_dmy and d_dis_dmy and 0 <= (d_dis_dmy - d_adm_dmy).days <= 90)
+    mdy_ok = bool(d_adm_mdy and d_dis_mdy and 0 <= (d_dis_mdy - d_adm_mdy).days <= 90)
+    if mdy_ok and not dmy_ok:
+        return (4, 0)
+    if dmy_ok and not mdy_ok:
+        return (0, 4)
+    return (0, 0)
+
+
+def compute_file_mdy_hints(ingested_files: list[IngestedFile]) -> dict[str, bool]:
+    """Infer per-file MM/DD vs DD/MM convention dynamically via intra-file + facility/MRN-prefix voting."""
+    by_facility: dict[tuple[str, str], list[int]] = {}
+    by_mrn_pfx: dict[tuple[str, str], list[int]] = {}
+    by_sys_pfx: dict[tuple[str, str], list[int]] = {}
+    per_file_info: dict[str, tuple[int, int, str | None, set[str], str | None, str, bool]] = {}
+
+    for ing in ingested_files:
+        if ing.kind == "quarantined" or not ing.text:
+            continue
+        lines = ing.text.splitlines()
+        mdy_v, dmy_v = count_mdy_dmy_votes(lines)
+        c_mdy, c_dmy = _chronological_pair_votes(ing.text)
+        mdy_v += c_mdy
+        dmy_v += c_dmy
+        explicit_hdr = bool(ing.rows and ing.rows[0] and any("MM/DD" in h.upper() or "MDY" in h.upper() for h in ing.rows[0]))
+        if explicit_hdr:
+            mdy_v += 10
+        facility, mrn_pfxs, sys_pfx, sep = _extract_origin_keys(ing)
+        per_file_info[ing.rel_path] = (mdy_v, dmy_v, facility, mrn_pfxs, sys_pfx, sep, explicit_hdr)
+        if facility:
+            slot = by_facility.setdefault((sep, facility), [0, 0])
+            slot[0] += mdy_v
+            slot[1] += dmy_v
+        for mp in mrn_pfxs:
+            slot = by_mrn_pfx.setdefault((sep, mp), [0, 0])
+            slot[0] += mdy_v
+            slot[1] += dmy_v
+        if sys_pfx:
+            slot = by_sys_pfx.setdefault((sep, sys_pfx), [0, 0])
+            slot[0] += mdy_v
+            slot[1] += dmy_v
+
+    hints: dict[str, bool] = {}
+    for rel, (mdy_v, dmy_v, facility, mrn_pfxs, sys_pfx, sep, explicit_hdr) in per_file_info.items():
+        if explicit_hdr:
+            hints[rel] = True
+        elif mdy_v != dmy_v:
+            hints[rel] = mdy_v > dmy_v
+        else:
+            score_m = score_d = 0
+            if facility and (sep, facility) in by_facility:
+                score_m += by_facility[(sep, facility)][0]
+                score_d += by_facility[(sep, facility)][1]
+            for mp in mrn_pfxs:
+                if (sep, mp) in by_mrn_pfx:
+                    score_m += by_mrn_pfx[(sep, mp)][0]
+                    score_d += by_mrn_pfx[(sep, mp)][1]
+            if score_m == 0 and score_d == 0 and sys_pfx and (sep, sys_pfx) in by_sys_pfx:
+                score_m += by_sys_pfx[(sep, sys_pfx)][0]
+                score_d += by_sys_pfx[(sep, sys_pfx)][1]
+            hints[rel] = score_m > score_d
+    return hints
+
+
+def _dict_has_patient_signal(d: Any, depth: int = 0) -> bool:
+    """Return True if a dict (up to depth 2) contains patient, person, visit, claim, or PII fields."""
+    if not isinstance(d, dict) or depth > 2:
+        return False
+    for k, v in d.items():
+        role = classify_field_name(k)
+        if role in (
+            "MRN", "AADHAAR", "ABHA_NUMBER", "ABHA_ADDRESS", "PAN", "INSURANCE_ID",
+            "PHONE", "EMAIL", "PATIENT_NAME", "NAME_GENERIC", "RELATIVE_NAME",
+            "MENTIONED_NAME", "DOB", "AGE", "AGE_SEX", "GENDER", "VILLAGE",
+            "ADDRESS", "PIN", "DATE",
+        ):
+            return True
+        kl = normalize_for_match(k)
+        if kl in {"visit_id", "claim_id", "bill_no", "patient_ref", "sample_id"}:
+            return True
+        if isinstance(v, dict) and _dict_has_patient_signal(v, depth + 1):
+            return True
+    return False
+
+
+def classify_json_structure(data: Any) -> tuple[bool, list[tuple[str, list[dict[str, Any]]]]]:
+    """Determine (is_doc, record_lists) dynamically without hardcoded key names."""
+    if not isinstance(data, dict):
+        return True, []
+    has_top_patient = isinstance(data.get("patient"), dict) or any(
+        classify_field_name(k) in ("MRN", "PATIENT_NAME", "AADHAAR", "ABHA_NUMBER", "PHONE")
+        for k, v in data.items()
+        if not isinstance(v, (dict, list))
+    )
+    if has_top_patient:
+        return True, []
+    rec_lists = [
+        (k, v)
+        for k, v in data.items()
+        if isinstance(v, list)
+        and v
+        and all(isinstance(x, dict) for x in v)
+        and any(_dict_has_patient_signal(x) for x in v[:5])
+    ]
+    return (len(rec_lists) == 0), rec_lists
+
+
+def extract_record_evidences(ingested: IngestedFile, mdy_hint: bool | None = None) -> list[RecordEvidence]:
     """Pass 1: extract RecordEvidence objects for every patient-bearing unit in an ingested file."""
     out: list[RecordEvidence] = []
     if ingested.kind == "quarantined":
         return out
 
-    # Check if file path is under clean/ or has no patient info
-    is_clean_hint = ingested.rel_path.startswith("clean/") or ingested.rel_path.endswith("README_export.txt")
+    is_clean_hint = ingested.rel_path.startswith("clean/")
 
     if ingested.kind in ("csv", "tsv") and ingested.rows:
         header = ingested.rows[0]
         body = ingested.rows[1:]
         roles = infer_column_roles_from_values(header, body)
-        col_mdy = [detect_mdy_preference([r[ci] for r in body if ci < len(r)], header[ci]) for ci in range(len(header))]
+        file_fallback_mdy = bool(mdy_hint) if mdy_hint is not None else False
+        col_mdy = []
+        for ci in range(len(header)):
+            m_v, d_v = count_mdy_dmy_votes([r[ci] for r in body if ci < len(r)], header[ci])
+            col_mdy.append((m_v > d_v) if m_v != d_v else file_fallback_mdy)
         for ri, row in enumerate(body):
             ev = RecordEvidence(rel_path=ingested.rel_path, loc=f"row:{ri}", is_clean_doc=is_clean_hint)
             fn_parts: list[str] = []
@@ -642,6 +880,10 @@ def extract_record_evidences(ingested: IngestedFile) -> list[RecordEvidence]:
                 hlow = normalize_for_match(header[ci])
                 if role == "CLINICAL":
                     _extract_clinical_tags_from_text(val, ev)
+                    if any(w in hlow for w in ("diag", "proc", "condition")):
+                        nv = normalize_for_match(transliterate_to_latin(val)) if has_devanagari(val) else normalize_for_match(val)
+                        if 4 <= len(nv) <= 80:
+                            ev.clinical_tags.add(f"cond:{nv}")
                     continue
                 if role == "MRN":
                     ev.mrns.add(normalize_mrn(val))
@@ -694,7 +936,6 @@ def extract_record_evidences(ingested: IngestedFile) -> list[RecordEvidence]:
                     else:
                         ev.patient_names.append(val)
                 elif role == "RELATIVE_NAME":
-                    # Strip leading S/o, D/o, W/o if present in combined guardian column
                     cleaned_rel = re.sub(r"^(?:S/o|D/o|W/o|C/O)\s+", "", val, flags=re.I).strip()
                     if cleaned_rel:
                         ev.relative_names.append(cleaned_rel)
@@ -702,6 +943,8 @@ def extract_record_evidences(ingested: IngestedFile) -> list[RecordEvidence]:
                         ev.genders.add("F")
                     elif re.match(r"^S/o\b", val, re.I):
                         ev.genders.add("M")
+                elif role == "MENTIONED_NAME":
+                    ev.mentioned_names.append(val)
                 elif role == "RELATION":
                     if val.lower() in ("w/o", "d/o"):
                         ev.genders.add("F")
@@ -709,6 +952,8 @@ def extract_record_evidences(ingested: IngestedFile) -> list[RecordEvidence]:
                         ev.genders.add("M")
                 elif role == "VILLAGE":
                     ev.villages.append(val)
+                elif role == "TEHSIL":
+                    ev.tehsils.append(val)
                 elif role == "DISTRICT":
                     ev.districts.append(val)
                 elif role == "DATE":
@@ -722,7 +967,6 @@ def extract_record_evidences(ingested: IngestedFile) -> list[RecordEvidence]:
                 combined = " ".join(fn_parts + ln_parts).strip()
                 if combined:
                     ev.patient_names.insert(0, combined)
-            # Check header for embedded MRN/name (e.g. ward_vitals_sheet)
             out.append(ev)
         return out
 
@@ -787,6 +1031,9 @@ def extract_record_evidences(ingested: IngestedFile) -> list[RecordEvidence]:
                 for c in code.get("coding") or []:
                     if c.get("code"):
                         ev.clinical_tags.add(f"icd:{c['code']}")
+                ctxt = code.get("text")
+                if isinstance(ctxt, str) and ctxt.strip():
+                    ev.clinical_tags.add(f"cond:{normalize_for_match(ctxt)}")
             elif rt == "Procedure":
                 ptxt = (res.get("code") or {}).get("text")
                 if ptxt:
@@ -796,12 +1043,7 @@ def extract_record_evidences(ingested: IngestedFile) -> list[RecordEvidence]:
 
     if ingested.kind == "json" and ingested.data is not None:
         data = ingested.data
-        has_top_patient = isinstance(data, dict) and isinstance(data.get("patient"), dict)
-        rec_lists = [
-            (k, v) for k, v in (data.items() if isinstance(data, dict) else [])
-            if k not in ("panels", "wards") and isinstance(v, list) and v and all(isinstance(x, dict) for x in v)
-        ]
-        is_doc = not isinstance(data, dict) or has_top_patient or not rec_lists
+        is_doc, rec_lists = classify_json_structure(data)
         if is_doc:
             ev = RecordEvidence(rel_path=ingested.rel_path, loc="doc", is_clean_doc=is_clean_hint)
             _extract_json_obj_evidence(data, ev)
@@ -818,10 +1060,10 @@ def extract_record_evidences(ingested: IngestedFile) -> list[RecordEvidence]:
     # text
     if ingested.text is not None:
         ev = RecordEvidence(rel_path=ingested.rel_path, loc="doc", is_clean_doc=is_clean_hint)
-        mdy_hint = detect_mdy_preference(ingested.text.splitlines()) or ("arogya" in ingested.rel_path.lower())
-        ev.mdy_hint = mdy_hint
+        eff_mdy = mdy_hint if mdy_hint is not None else detect_mdy_preference(ingested.text.splitlines())
+        ev.mdy_hint = eff_mdy
         if not is_clean_hint:
-            extract_text_evidence(ingested.text, ev, mdy_hint=mdy_hint)
+            extract_text_evidence(ingested.text, ev, mdy_hint=eff_mdy)
             _extract_clinical_tags_from_text(ingested.text, ev)
             # Extract filename MRN/phone if present
             fname_ph = re.search(r"(?<!\d)([6-9]\d{9})(?!\d)", Path(ingested.rel_path).stem)
@@ -835,13 +1077,14 @@ def extract_record_evidences(ingested: IngestedFile) -> list[RecordEvidence]:
 
 def _extract_json_obj_evidence(obj: Any, ev: RecordEvidence, parent_key: str = "") -> None:
     if isinstance(obj, dict):
-        # Special handling for {"first": ..., "last": ..., "local": ...}
+        # Special handling for split name objects {"first": ..., "last": ..., ...}
         if "first" in obj or "last" in obj:
-            full = " ".join(str(obj[k]) for k in ("first", "last") if obj.get(k)).strip()
+            full = " ".join(str(obj[k]) for k in ("first", "middle", "last") if obj.get(k)).strip()
             if full:
                 ev.patient_names.append(full)
-            if obj.get("local"):
-                ev.patient_names.append(str(obj["local"]).strip())
+            for k, v in obj.items():
+                if k not in ("first", "middle", "last") and isinstance(v, str) and v.strip():
+                    ev.patient_names.append(v.strip())
             return
         # Special handling for FHIR-like or guardian dict {"relation": ..., "name": ...}
         if "relation" in obj and "name" in obj and isinstance(obj["name"], str):
@@ -853,11 +1096,16 @@ def _extract_json_obj_evidence(obj: Any, ev: RecordEvidence, parent_key: str = "
                 ev.genders.add("M")
             return
 
+        parent_role = classify_field_name(parent_key) if parent_key else None
         for k, v in obj.items():
             role = classify_field_name(k)
             if role == "CLINICAL":
                 if isinstance(v, (str, list, dict)):
                     _extract_clinical_tags_from_text(str(v), ev)
+                    if isinstance(v, str) and any(w in k.lower() for w in ("diag", "proc", "condition")):
+                        nv = normalize_for_match(transliterate_to_latin(v)) if has_devanagari(v) else normalize_for_match(v)
+                        if 4 <= len(nv) <= 80:
+                            ev.clinical_tags.add(f"cond:{nv}")
                 continue
             if isinstance(v, (dict, list)):
                 _extract_json_obj_evidence(v, ev, parent_key=k)
@@ -900,12 +1148,16 @@ def _extract_json_obj_evidence(obj: Any, ev: RecordEvidence, parent_key: str = "
                     g = _extract_gender_token(sval)
                     if g:
                         ev.genders.add(g)
-                elif role == "PATIENT_NAME" or (role == "NAME_GENERIC" and parent_key.lower() in ("patient", "raised_by", "patients")):
+                elif role == "MENTIONED_NAME" or (role == "NAME_GENERIC" and parent_role == "MENTIONED_NAME"):
+                    ev.mentioned_names.append(sval)
+                elif role == "PATIENT_NAME" or (role == "NAME_GENERIC" and parent_key.lower() in ("patient", "patients", "beneficiary", "subject")):
                     ev.patient_names.append(sval)
                 elif role == "RELATIVE_NAME":
                     ev.relative_names.append(sval)
                 elif role == "VILLAGE":
                     ev.villages.append(sval)
+                elif role == "TEHSIL":
+                    ev.tehsils.append(sval)
                 elif role == "DISTRICT":
                     ev.districts.append(sval)
                 elif role == "DATE":
@@ -921,19 +1173,30 @@ def _extract_json_obj_evidence(obj: Any, ev: RecordEvidence, parent_key: str = "
 
 
 def build_dataset_lexicon(evidences: list[RecordEvidence]) -> DatasetLexicon:
-    """Harvest dataset-internal names & villages (never hardcoded to dev) for Pass-2 scrubbing."""
+    """Harvest dataset-internal names & geography (never hardcoded to dev) for Pass-2 scrubbing."""
     lex = DatasetLexicon()
     for ev in evidences:
         if ev.is_clean_doc:
             continue
-        for nm in ev.patient_names + ev.relative_names:
+        for dist in ev.districts:
+            d_lat = normalize_for_match(transliterate_to_latin(dist)) if has_devanagari(dist) else normalize_for_match(dist)
+            if len(d_lat) >= 3:
+                lex.districts_norm.add(d_lat)
+            if has_devanagari(dist) and len(dist.strip()) >= 2:
+                lex.districts_deva.add(dist.strip())
+        for teh in ev.tehsils:
+            t_lat = normalize_for_match(transliterate_to_latin(teh)) if has_devanagari(teh) else normalize_for_match(teh)
+            if len(t_lat) >= 3:
+                lex.tehsils_norm.add(t_lat)
+        geo_words = lex.districts_norm | lex.tehsils_norm
+        for nm in ev.patient_names + ev.relative_names + ev.mentioned_names:
             toks = canonicalize_name_tokens(nm, drop_honorifics=True)
             if len(toks) >= 2:
                 lex.full_names_norm.add(" ".join(toks))
                 for t in toks[:1]:
-                    if len(t) >= 4 and t not in CLINICAL_AND_COMMON_WORDS:
+                    if len(t) >= 4 and t not in CLINICAL_AND_COMMON_WORDS and t not in geo_words:
                         lex.given_names_norm.add(t)
-            elif len(toks) == 1 and len(toks[0]) >= 4 and toks[0] not in CLINICAL_AND_COMMON_WORDS:
+            elif len(toks) == 1 and len(toks[0]) >= 4 and toks[0] not in CLINICAL_AND_COMMON_WORDS and toks[0] not in geo_words:
                 lex.given_names_norm.add(toks[0])
             if has_devanagari(nm):
                 cleaned = " ".join(nm.split())
@@ -941,7 +1204,7 @@ def build_dataset_lexicon(evidences: list[RecordEvidence]) -> DatasetLexicon:
                     lex.full_names_deva.add(cleaned)
         for v in ev.villages:
             v_lat = normalize_for_match(transliterate_to_latin(v))
-            if len(v_lat) >= 4 and v_lat not in CLINICAL_AND_COMMON_WORDS:
+            if len(v_lat) >= 4 and v_lat not in CLINICAL_AND_COMMON_WORDS and v_lat not in geo_words:
                 lex.villages_norm.add(v_lat)
             if has_devanagari(v) and len(v.strip()) >= 3:
                 lex.villages_deva.add(v.strip())
@@ -1119,12 +1382,22 @@ class TextScrubber:
             ):
                 reps.append((m.start(1), m.end(1), "[REGION]"))
 
-        # 5. Anchored patient & relative names
+        # 5. Anchored patient, mention, & relative names
         for m in _PATIENT_LABEL_LATIN_RE.finditer(text):
             nm = _clean_captured_name(m.group(1))
             if nm:
                 end = m.start(1) + len(nm)
                 reps.append((m.start(1), end, self._patient_placeholder()))
+        for m in _MENTION_LABEL_LATIN_RE.finditer(text):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                end = m.start(1) + len(nm)
+                reps.append((m.start(1), end, "[NAME]"))
+        for m in _VISITOR_LINE_RE.finditer(text):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                end = m.start(1) + len(nm)
+                reps.append((m.start(1), end, "[NAME]"))
         for m in _PATIENT_LABEL_DEVA_RE.finditer(text):
             nm = _clean_captured_name(m.group(1))
             if nm:
@@ -1173,7 +1446,8 @@ class TextScrubber:
         self._sweep_lexicon(text, reps, protected)
 
         # 7. Classical ML name classifier sweep (catches unseen names & planted canaries)
-        for s, e, _script in self.ner.predict_name_spans(text, protected):
+        geo_words = frozenset(self.lex.districts_norm | self.lex.tehsils_norm | self.lex.districts_deva)
+        for s, e, _script in self.ner.predict_name_spans(text, protected, non_person_words=geo_words):
             reps.append((s, e, "[NAME]"))
 
         return self._apply_replacements(text, reps, protected)
@@ -1184,24 +1458,26 @@ class TextScrubber:
         reps: list[tuple[int, int, str]],
         protected: list[tuple[int, int, str]],
     ) -> None:
+        geo_words = self.lex.districts_norm | self.lex.tehsils_norm
         # Match multi-word Latin capitalized spans and Devanagari multi-word spans against lexicon
         for m in re.finditer(r"\b[A-Z][a-zA-Z.'-]*(?:\s+[A-Z][a-zA-Z.'-]*){1,2}\b", text):
             if overlaps_protected(m.start(), m.end(), protected):
                 continue
+            vnorm = normalize_for_match(m.group(0))
+            if vnorm in geo_words:
+                continue
             cand_norm = " ".join(canonicalize_name_tokens(m.group(0), drop_honorifics=True))
             if cand_norm in self.lex.full_names_norm:
                 reps.append((m.start(), m.end(), self._patient_placeholder()))
-            else:
-                vnorm = normalize_for_match(m.group(0))
-                if vnorm in self.lex.villages_norm:
-                    reps.append((m.start(), m.end(), "[VILLAGE]"))
+            elif vnorm in self.lex.villages_norm:
+                reps.append((m.start(), m.end(), "[VILLAGE]"))
 
         # Single-word village or known patient first-name only when standalone capitalized & non-clinical
         for m in re.finditer(r"\b[A-Z][a-z]{3,20}\b", text):
             if overlaps_protected(m.start(), m.end(), protected):
                 continue
             low = normalize_for_match(m.group(0))
-            if low in CLINICAL_AND_COMMON_WORDS:
+            if low in CLINICAL_AND_COMMON_WORDS or low in geo_words:
                 continue
             if low in self.lex.villages_norm:
                 reps.append((m.start(), m.end(), "[VILLAGE]"))
@@ -1213,16 +1489,18 @@ class TextScrubber:
                 if overlaps_protected(m.start(), m.end(), protected):
                     continue
                 seg = m.group(0).strip()
+                if seg in self.lex.districts_deva:
+                    continue
                 if seg in self.lex.full_names_deva:
                     reps.append((m.start(), m.end(), self._patient_placeholder()))
                 elif seg in self.lex.villages_deva:
                     reps.append((m.start(), m.end(), "[VILLAGE]"))
                 else:
-                    # Cross-script check via transliteration
+                    vlat = normalize_for_match(transliterate_to_latin(seg))
+                    if vlat in geo_words:
+                        continue
                     lat_tokens = canonicalize_name_tokens(seg, drop_honorifics=True)
                     if len(lat_tokens) >= 2 and " ".join(lat_tokens) in self.lex.full_names_norm:
                         reps.append((m.start(), m.end(), self._patient_placeholder()))
-                    else:
-                        vlat = normalize_for_match(transliterate_to_latin(seg))
-                        if vlat in self.lex.villages_norm:
-                            reps.append((m.start(), m.end(), "[VILLAGE]"))
+                    elif vlat in self.lex.villages_norm:
+                        reps.append((m.start(), m.end(), "[VILLAGE]"))

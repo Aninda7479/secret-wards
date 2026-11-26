@@ -38,8 +38,8 @@ _FIRST_DEVA = [
 ]
 _LAST_DEVA = [
     "अग्रवाल", "बंसल", "चोपड़ा", "देशमुख", "गर्ग", "जोशी", "कपूर", "कुलकर्णी", "मेहता", "सक्सेना",
-    "सेन", "सिन्हा", "त्रिपाठी", "त्रिवेदी", "उपाध्याय", "भट्टाचार्य", "रिज़वी", "हुसैन", "पठान",
-    "गिल", "संधू", "ठाकुर", "रावत", "बिष्ट", "शुक्ला", "द्विवेदी", "चतुर्वेदी",
+    "सेन", "सिन्हा", "त्रिपाठी", "त्रिवेदी", "उपाध्याय", "मुखर्जी", "चटर्जी", "बनर्जी", "पठान",
+    "गिल", "संधू", "गोखले", "रावत", "बिष्ट", "शुक्ला", "द्विवेदी", "चतुर्वेदी",
 ]
 
 _POS_TEMPLATES_LATIN = [
@@ -65,16 +65,16 @@ _POS_TEMPLATES_DEVA = [
     "परिचर: {name}",
 ]
 _NEG_TEMPLATES = [
-    "DENGUE MANAGEMENT PROTOCOL (Version 3.1). Platelet count below 20000 /uL requires admission to Ward 5 (Medicine).",
-    "Dr. Ramesh Srivastava (MD Medicine) reviewed the patient. Continue Tab Paracetamol 650 mg 1-1-1 x 5 days.",
-    "Dr. Vandana Kulshrestha prescribed Tab Metformin 500 mg 1-0-1 and Tab Amlodipine 5 mg 0-0-1.",
+    "MALARIA MANAGEMENT PROTOCOL (Version 2.0). Platelet count below 50000 /uL requires admission to Ward 3 (Medicine).",
+    "Dr. Arvind Deshpande (MD Medicine) reviewed the patient. Continue Tab Paracetamol 500 mg 1-1-1 x 5 days.",
+    "Dr. Sunanda Gokhale prescribed Tab Metformin 500 mg 1-0-1 and Tab Amlodipine 5 mg 0-0-1.",
     "Diagnosis: Addison's disease (E27.1); Parkinson's disease (G20); Bell's palsy (G51.0); Crohn's disease (K50.9).",
-    "Presenting complaints: C/O fever for 6 days, generalised weakness. K/C/O DM2 x 8 yrs.",
+    "Presenting complaints: C/O cough for 6 days, generalised weakness. K/C/O asthma x 8 yrs.",
     "Haemoglobin 14.0 g/dL | Random Blood Sugar 245 mg/dL | Serum Creatinine 2.5 mg/dL | TSH 3.5 mIU/L.",
-    "Procedure: Laparoscopic cholecystectomy, Appendicectomy, Cataract surgery, Haemodialysis session.",
-    "Sanjeevani Multispeciality Hospital, Lucknow. District Hospital Hardoi. Codes follow ICD-10 and LOINC.",
+    "Procedure: Appendicectomy, Cataract surgery, Craniotomy, Renal transplant.",
+    "Apex Multispeciality Hospital, Kanpur. Kalyani Medical Centre, Varanasi. Codes follow SNOMED and LOINC.",
     "ASHA workers should follow up discharged patients on day 3. Oxygen given en route.",
-    "Arogya Seva Sadan, Sitapur. Review after 2 weeks with Dr. Imtiaz Ahmed (MS Surgery).",
+    "Navjeevan Diagnostics, Indore. Review after 2 weeks with Dr. Naveen Hegde (MS Surgery).",
 ]
 
 

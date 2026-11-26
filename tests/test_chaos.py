@@ -109,6 +109,87 @@ class TestChaosGeneralization(unittest.TestCase):
             self.assertIsNotNone(csv_psn)
             self.assertEqual(csv_psn, rx_psn)
 
+    def test_unseen_hospital_codes_mdy_and_facility_names(self) -> None:
+        """Verify fixes for former hardcoding gaps: Jyoti/Jeevan names, unseen MRNs, pooled MDY, non-misc logs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "inp"
+            out = root / "out"
+            (inp / "reg").mkdir(parents=True)
+            (inp / "notes").mkdir(parents=True)
+            (inp / "unseen_misc").mkdir(parents=True)
+
+            (inp / "reg" / "kmc_reg.csv").write_text(
+                "UHID,Patient Name,Gender,Age,Mobile,District\n"
+                "KMC-0098123,Jyoti Sharma,F,34,9811122334,Kannur\n"
+                "KMC-0098124,Jeevan Verma,M,51,9811122335,Kannur\n"
+                "BGH2026-019283,Kavitha Nair,F,29,9811122336,Ernakulam\n",
+                encoding="utf-8",
+            )
+            (inp / "notes" / "kmc_ds_01.txt").write_text(
+                "Kalyani Medical Centre, Kannur\n"
+                "Patient Name: Jeevan Verma  UHID: KMC-0098124\n"
+                "Procedure: Craniotomy\n"
+                "Admission: 05/19/2026\nDischarge: 05/24/2026\n",
+                encoding="utf-8",
+            )
+            (inp / "notes" / "kmc_nursing_01.txt").write_text(
+                "05/08/2026 10:00 - Jyoti ji ka BP 140/90. Attendant Jeevan Verma.\n"
+                "Ref KMC-0098123 and BGH2026-019283. Follow up 05/12/2026.\n",
+                encoding="utf-8",
+            )
+            (inp / "notes" / "visitor_log_ward3.txt").write_text(
+                "VISITOR LOG\n18:40 - Vikramaditya Menon (attendant, bed 12), mob 9988776655\n",
+                encoding="utf-8",
+            )
+            (inp / "unseen_misc" / "helpdesk.json").write_text(
+                json.dumps({"tickets": [{"id": "T-1", "raised_by": {"name": "Ananya Sengupta", "phone": "9123456789"}}]}),
+                encoding="utf-8",
+            )
+            (inp / "unseen_misc" / "dept_census.json").write_text(
+                json.dumps({"hospital": "Kalyani Medical Centre", "departments": [{"dept": "Neurology", "beds": 15}]}),
+                encoding="utf-8",
+            )
+
+            policy = load_policy(Path(__file__).resolve().parents[1] / "config" / "policy.yaml")
+            run_pipeline(inp, out, policy, b"unseen-secret")
+
+            san = out / "sanitized"
+            joined = "\n".join(p.read_text(encoding="utf-8") for p in san.rglob("*") if p.is_file())
+            for secret_tok in (
+                "Jyoti", "Jeevan", "Verma", "Sharma", "Kavitha", "Nair",
+                "Vikramaditya", "Menon", "Ananya", "Sengupta",
+                "KMC-0098123", "KMC-0098124", "BGH2026-019283",
+                "9811122334", "9988776655", "9123456789",
+            ):
+                self.assertNotIn(secret_tok, joined, msg=f"Leaked unseen token: {secret_tok}")
+
+            # Preserves unseen facility + rare procedure + non-PII census structure
+            ds_txt = (san / "notes" / "kmc_ds_01.txt").read_text(encoding="utf-8")
+            self.assertIn("Kalyani Medical Centre", ds_txt)
+            self.assertIn("Craniotomy", ds_txt)
+
+            # Pooled MDY preserved exact MM/DD/YYYY format and 5-day gap on kmc_ds_01 + 4-day gap on kmc_nursing_01
+            import datetime as _dt
+            import re as _re
+            ds_dates = [_dt.datetime.strptime(m, "%m/%d/%Y").date() for m in _re.findall(r"\d{2}/\d{2}/\d{4}", ds_txt)]
+            self.assertEqual(len(ds_dates), 2)
+            self.assertEqual((ds_dates[1] - ds_dates[0]).days, 5)
+
+            nurse_txt = (san / "notes" / "kmc_nursing_01.txt").read_text(encoding="utf-8")
+            n_dates = [_dt.datetime.strptime(m, "%m/%d/%Y").date() for m in _re.findall(r"\d{2}/\d{2}/\d{4}", nurse_txt)]
+            self.assertEqual(len(n_dates), 2)
+            self.assertEqual((n_dates[1] - n_dates[0]).days, 4)
+
+            # Non-patient logs/census/helpdesk outside misc/ remain unlinked (patient: null)
+            recs = [json.loads(l) for l in (out / "records.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            by_file = {(r["file"], r["loc"]): r["patient"] for r in recs}
+            self.assertIsNone(by_file[("sanitized/notes/visitor_log_ward3.txt", "doc")])
+            self.assertIsNone(by_file[("sanitized/unseen_misc/helpdesk.json", "/tickets/0")])
+            self.assertIsNone(by_file[("sanitized/unseen_misc/dept_census.json", "doc")])
+            self.assertIsNotNone(by_file[("sanitized/notes/kmc_ds_01.txt", "doc")])
+            self.assertEqual(by_file[("sanitized/notes/kmc_ds_01.txt", "doc")], by_file[("sanitized/reg/kmc_reg.csv", "row:1")])
+
 
 if __name__ == "__main__":
     unittest.main()

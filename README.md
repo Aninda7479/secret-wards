@@ -10,7 +10,7 @@ Offline, CPU-only, LLM-free privacy engineering pipeline for **Yugaantar DevForg
 - **Runtime:** Python 3.10+, CPU-only, strictly offline during `run`.
 - **No LLMs or heavy models:** Zero LLMs, zero generative models, zero transformers $>50\text{M}$ parameters.
 - **Libraries (`requirements.txt`):** `rapidfuzz`, `cryptography`, `PyYAML`, `regex`, `python-dateutil`.
-- **Declared Model:** `raksha/ner_weights.json` — a lightweight **4.0 KB, 149-feature Averaged Perceptron** classifier trained exclusively on synthetic pan-Indian phonotactic templates (`scripts/train_ner.py`), never on `dev/` data.
+- **Declared Model:** `raksha/ner_weights.json` — a lightweight **5.5 KB, 208-feature Averaged Perceptron** classifier trained exclusively on synthetic pan-Indian phonotactic templates (`scripts/train_ner.py`), never on `dev/` data.
 
 ```bash
 pip install -r requirements.txt
@@ -68,8 +68,8 @@ python ../Secret-Wards-ToolKit/check_submission.py --repo . --run
 - **Unseen Generalization:** Combines semantic + value-voted column classification, run-scoped dynamic dataset lexicon harvesting, and the Averaged Perceptron sequence scorer for unanchored names and planted canaries.
 
 ### Linkage & Pseudonymization (`raksha/linkage.py`)
-- Transliterates Devanagari to Latin with Hindi schwa-deletion and computes Indian phonetic skeletons (`मोहम्मद शाहिद` $\leftrightarrow$ `Mohd. Shahid`, `शिवगढ़` $\leftrightarrow$ `Shivgarh`).
-- Links records across strong IDs (conflict-guarded bucket partitioning) and unique multi-clue corroboration (`name + DOB/relative/village`), including fragmented notes (`Asha, W/o Kamal`), while refusing to merge homonyms with conflicting DOB, gender, age, relative, or village.
+- Transliterates Devanagari to Latin with Hindi schwa-deletion and computes Indian phonetic skeletons (`मोहम्मद तारिक` $\leftrightarrow$ `Mohd. Tariq`, `रामगढ़` $\leftrightarrow$ `Ramgarh`).
+- Links records across strong IDs (conflict-guarded bucket partitioning) and unique multi-clue corroboration (`name + DOB/relative/village`), including fragmented notes (`Meera, W/o Rajesh`), while refusing to merge homonyms with conflicting DOB, gender, age, relative, or village.
 - Issues deterministic, non-reversible `PSN-XXXXXX` pseudonyms via `HMAC-SHA256(RAKSHA_SECRET, cluster_key)` and injects them inside exported records and `records.jsonl`.
 
 ### Privacy Layer & FHIR R4 Integrity (`raksha/privacy.py`, `raksha/fhir_clean.py`, `raksha/writers.py`)

@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .context import find_protected_spans
 from .detect import (
     _AADHAAR_MASKED_RE,
     _MRN_CODE_RE,
@@ -16,6 +17,8 @@ from .detect import (
     DatasetLexicon,
     TextScrubber,
     classify_field_name,
+    classify_json_structure,
+    count_mdy_dmy_votes,
     detect_mdy_preference,
     fold_digits,
     format_shifted_date,
@@ -157,6 +160,7 @@ def render_csv_tsv(
     name_to_psn: dict[str, str],
     secret: bytes,
     policy: dict[str, Any],
+    file_mdy_hint: bool = False,
 ) -> tuple[str, list[dict[str, Any]], int, int]:
     """Sanitize a CSV/TSV file while preserving columns, delimiter, and injecting pseudonyms."""
     rows = ingested.rows or []
@@ -165,7 +169,10 @@ def render_csv_tsv(
 
     header, body = rows[0], rows[1:]
     roles = infer_column_roles_from_values(header, body)
-    col_mdy = [detect_mdy_preference([r[ci] for r in body if ci < len(r)], header[ci]) for ci in range(len(header))]
+    col_mdy = []
+    for ci in range(len(header)):
+        m_v, d_v = count_mdy_dmy_votes([r[ci] for r in body if ci < len(r)], header[ci])
+        col_mdy.append((m_v > d_v) if m_v != d_v else file_mdy_hint)
     is_clean = ingested.rel_path.startswith("clean/")
 
     # Sanitize headers only if header contains PII (e.g. ward_vitals_sheet.csv)
@@ -226,6 +233,12 @@ def render_csv_tsv(
                 if psn and not psn_injected:
                     new_row.append(psn)
                     psn_injected = True
+                else:
+                    new_row.append("[NAME]")
+                id_count += 1
+            elif role == "MENTIONED_NAME":
+                if any(k_sp == "doctor" for _, _, k_sp in find_protected_spans(val)):
+                    new_row.append(scrubber.scrub_text(val, decode_b64=True))
                 else:
                     new_row.append("[NAME]")
                 id_count += 1
@@ -349,7 +362,7 @@ def _scrub_json_node(
         ]
 
     if isinstance(node, dict):
-        # Handle {"first": ..., "last": ..., "local": ...}
+        # Handle split name objects {"first": ..., "last": ..., ...}
         if "first" in node or "last" in node:
             out_d: dict[str, Any] = {}
             for k, v in node.items():
@@ -357,7 +370,7 @@ def _scrub_json_node(
                     out_d[k] = psn if psn else "[NAME]"
                     if psn:
                         psn_state["injected"] = True
-                elif k in ("last", "local"):
+                elif k in ("last", "middle") or isinstance(v, str):
                     out_d[k] = "[NAME]"
                 else:
                     out_d[k] = _scrub_json_node(v, k, scrubber, psn, shift, plan, mrn_to_psn, name_to_psn, secret, policy, psn_state, counters)
@@ -369,10 +382,21 @@ def _scrub_json_node(
         parent_role = classify_field_name(parent_key)
 
         for k, v in node.items():
-            # Sanitize dictionary key itself if parent is by_uhid / by_name or key contains PII
+            # Sanitize dictionary key itself if key contains PII/MRN or parent is an index map
             new_k = k
             k_psn = _lookup_mrn_or_name_psn(k, mrn_to_psn, name_to_psn)
-            if parent_role in ("MRN", "PATIENT_NAME") or k_psn or _MRN_CODE_RE.search(k) or _PHONE_RE.search(fold_digits(k)):
+            k_norm_name = " ".join(canonicalize_name_tokens(k, drop_honorifics=True))
+            k_norm_mrn = normalize_mrn(k)
+            is_pii_key = (
+                parent_role in ("MRN", "PATIENT_NAME")
+                or parent_key.lower().startswith("by_")
+                or bool(k_psn)
+                or (k_norm_name in scrubber.lex.full_names_norm)
+                or (k_norm_mrn in scrubber.lex.mrns)
+                or bool(_MRN_CODE_RE.search(k))
+                or bool(_PHONE_RE.search(fold_digits(k)))
+            )
+            if is_pii_key:
                 key_counter += 1
                 if k_psn:
                     cand_k = k_psn if k_psn not in out_dict else f"{k_psn}_{key_counter}"
@@ -393,7 +417,7 @@ def _scrub_json_node(
             elif isinstance(v, bool):
                 out_dict[new_k] = v
             elif isinstance(v, (int, float)):
-                # Catch Aadhaar / Phone stored as raw JSON int (e.g. "aadhar_no": 902115225016)
+                # Catch Aadhaar / Phone stored as raw JSON int
                 if role in ("AADHAAR", "ABHA_NUMBER", "PHONE", "MRN", "PIN"):
                     out_dict[new_k] = None
                     counters["ids"] += 1
@@ -419,7 +443,14 @@ def _scrub_json_node(
                     if psn:
                         psn_state["injected"] = True
                     counters["ids"] += 1
-                elif role == "PATIENT_NAME" or (role == "NAME_GENERIC" and parent_key.lower() in ("patient", "raised_by", "patients")):
+                elif role == "MENTIONED_NAME" or (role == "NAME_GENERIC" and parent_role == "MENTIONED_NAME"):
+                    # Keep doctor mentions intact if present, otherwise mask caller/witness name
+                    if any(k_sp == "doctor" for _, _, k_sp in find_protected_spans(v)):
+                        out_dict[new_k] = scrubber.scrub_text(v, decode_b64=True)
+                    else:
+                        out_dict[new_k] = "[NAME]"
+                    counters["ids"] += 1
+                elif role == "PATIENT_NAME" or (role == "NAME_GENERIC" and parent_key.lower() in ("patient", "patients", "beneficiary", "subject")):
                     if psn and not psn_state["injected"]:
                         out_dict[new_k] = psn
                         psn_state["injected"] = True
@@ -493,8 +524,8 @@ def _scrub_json_node(
                     else:
                         out_dict[new_k] = v
                 else:
-                    # Also handle values inside by_name dict where value is MRN
-                    if parent_role == "PATIENT_NAME" and _MRN_CODE_RE.fullmatch(sval):
+                    # Handle values inside name/patient index dicts where the value itself is an MRN
+                    if (parent_role == "PATIENT_NAME" or parent_key.lower().startswith("by_")) and _MRN_CODE_RE.fullmatch(sval):
                         val_psn = mrn_to_psn.get(normalize_mrn(sval))
                         out_dict[new_k] = val_psn if val_psn else "[MRN]"
                         counters["ids"] += 1
@@ -565,12 +596,7 @@ def render_json_or_fhir(
             0,
         )
 
-    has_top_patient = isinstance(data, dict) and isinstance(data.get("patient"), dict)
-    rec_lists = [
-        (k, v) for k, v in (data.items() if isinstance(data, dict) else [])
-        if k not in ("panels", "wards") and isinstance(v, list) and v and all(isinstance(x, dict) for x in v)
-    ]
-    is_doc = not isinstance(data, dict) or has_top_patient or not rec_lists
+    is_doc, rec_lists = classify_json_structure(data)
 
     records_out: list[dict[str, Any]] = []
     total_ids = 0
@@ -649,19 +675,20 @@ def render_text(
     lexicon: DatasetLexicon,
     ner: ClassicalNameClassifier,
     policy: dict[str, Any],
+    file_mdy_hint: bool | None = None,
 ) -> tuple[str, list[dict[str, Any]], int, int]:
     """Sanitize free-text clinical notes, prescriptions, discharge summaries, and WhatsApp forwards."""
     text = ingested.text or ""
-    is_clean = ingested.rel_path.startswith("clean/") or ingested.rel_path.endswith("README_export.txt")
+    is_clean = ingested.rel_path.startswith("clean/")
     ev_idx = ev_index_by_key.get((ingested.rel_path, "doc"))
     cid = linkage.record_to_cluster.get(ev_idx) if ev_idx is not None else None
     psn = linkage.pseudonyms.get(cid) if cid is not None else None
     shift = linkage.date_shifts.get(cid, 0) if cid is not None else 0
     plan = plans.get(cid) if cid is not None else None
-    mdy_hint = False
-    if ev_idx is not None:
-        # Retrieve mdy_hint from evidence or filename
-        mdy_hint = detect_mdy_preference(text.splitlines()) or ("arogya" in ingested.rel_path.lower())
+    if file_mdy_hint is not None:
+        mdy_hint = file_mdy_hint
+    else:
+        mdy_hint = detect_mdy_preference(text.splitlines())
 
     scrubber = _make_scrubber(lexicon, ner, psn, shift, mdy_hint, plan, policy)
     cleaned = scrubber.scrub_text(text, decode_b64=True, is_clean_doc=is_clean)

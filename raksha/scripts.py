@@ -231,7 +231,7 @@ def transliterate_devanagari_word(word: str) -> str:
                 # Keep schwa before signs (anusvara) or if previous was consonant with virama
                 next_is_sign = syllables[idx + 1][1] in ("n", "m", "h") and not syllables[idx + 1][0]
                 if prev_explicit and not next_is_sign and next_is_cons and next_explicit and idx + 1 < m:
-                    # Drop medial schwa in >= 3-syllable words like par-va-ti -> parvati, dur-ga-mau -> durgamau
+                    # Drop medial schwa in >= 3-syllable words (C V1 C2 V2 where V1 is explicit)
                     if m >= 3:
                         continue
             out.append("a")

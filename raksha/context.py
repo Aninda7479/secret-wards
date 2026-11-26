@@ -58,10 +58,18 @@ _ADDRESS_CONTEXT_HINT_RE = re.compile(
     r"(?i)(?:Address|पता|H\.?\s*No\.?|House|Makan|मकान|Mohalla|मोहल्ला|C/O|Tehsil|तहसील|Distt\.?|जिला|Pin|Vill\.?|Gram|ग्राम)"
 )
 
-# Hospital / lab institution names (preserve probes, not patient names)
+# Hospital / lab institution names (protected structurally by institutional suffix, never hardcoded by name)
 _FACILITY_RE = re.compile(
-    r"\b(?:[A-Z][a-zA-Z]+\s+){1,4}(?:Multispeciality\s+Hospital|Charitable\s+Hospital|"
-    r"District\s+Hospital(?:\s+[A-Z][a-zA-Z]+)?|Hospital|Seva\s+Sadan|Diagnostics|Pathology|Labs)\b",
+    r"\b(?:[A-Z][a-zA-Z'-]+\s+){1,4}"
+    r"(?:(?i:Multispeciality\s+Hospital|Charitable\s+Hospital|"
+    r"In-?house\s+Lab(?:oratory)?|Medical\s+Cent(?:re|er)|Health\s+Cent(?:re|er)|"
+    r"Nursing\s+Home|Hospital|Seva\s+Sadan|Diagnostics|Pathology|Labs?|Clinic)"
+    r"|(?i:District\s+Hospital)(?:\s+[A-Z][a-zA-Z-]+)?)"
+    r"(?:\s*\([A-Z][a-zA-Z\s-]{2,30}\))?",
+)
+_FACILITY_DEVA_RE = re.compile(
+    r"[\u0900-\u097f]+(?:\s+[\u0900-\u097f]+){0,3}\s+"
+    r"(?:अस्पताल|चिकित्सालय|सेवा\s+सदन|हॉस्पिटल|डायग्नोस्टिक्स|लैब्स?)",
 )
 
 # Diagnosis lines in discharge summaries (never patient names; protects English & Hindi disease names)
@@ -77,12 +85,12 @@ _DOSE_FREQ_VITAL_RE = re.compile(
     r"|(?:\b(?:BP|Pulse|Temp|SpO2|RR|RBS|HbA1c|Hb|WBC|TSH|Cr)\s*[:=]?\s*\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?(?:\s*(?:mmHg|/min|°?[FC]|%|mg/dL|g/dL|mmol/L|mIU/L|/uL))?)"
     r"|(?:\b(?:Dolo|Paracetamol|Tab|Cap|Inj|Syp|Inh|ORS)\s+\d+(?:\.\d+)?(?:\s*(?:BD|OD|TDS|QID|SOS|HS|IV|IM))?(?:\s*x\s*\d+\s*(?:days?|wks?|weeks?|months?))?)"
     r"|(?:\b(?:BD|OD|TDS|QID|SOS)\s*x\s*\d+\s*(?:days?|wks?|weeks?|months?)\b)"
-    # Lab reference ranges: avoid matching IPD-2026-00450, 91-3514-4654-5892, or 5-5 Indian phones
+    # Lab reference ranges: avoid matching hyphenated MRNs (XX-YYYY-NNNNN), ABHA (91-XXXX-), or 5-5 Indian phones
     r"|(?:(?<![A-Za-z0-9-])(?!91-\d{4}-)(?![6-9]\d{4}-\d{5}\b)(?!20\d{2}-\d{4,}\b)\d+(?:\.\d+)?-\d+(?:\.\d+)?(?![A-Za-z0-9-]))"
     r"|(?:\b(?:ICD-10|LOINC|SNOMED)\b)"
     r"|(?:\b[A-Z]\d{2}(?:\.\d{1,2})?\b)"
     r"|(?:\b\d{3,5}-\d\b)"
-    r"|(?:\b(?:MG|SG|SE|SN|BM|MC|MD)\d{3}[A-Z]\b)"
+    r"|(?-i:\b[A-Z]{2}\d{3}[A-Z]\b)"
     r"|(?:\bASHA\s+workers?\b)"
 )
 
@@ -125,25 +133,20 @@ CLINICAL_AND_COMMON_WORDS: frozenset[str] = frozenset({
     "protocol", "management", "formulary", "census", "worker", "workers", "nodal",
     "officer", "loinc", "icd", "snomed", "fhir", "bundle", "composition", "encounter",
     "observation", "medication", "request", "practitioner", "organization", "document",
-    "sanjeevani", "multispeciality", "jeevan", "jyoti", "charitable", "arogya", "seva",
-    "sadan", "district", "hardoi", "city", "diagnostics", "lifeline", "pathology",
-    "pathkind", "labs", "lab", "lims", "ehospital", "his", "exports", "export", "it",
-    "cell", "research", "data", "january", "february", "march", "april", "may", "june",
+    "multispeciality", "charitable", "district", "diagnostics", "pathology",
+    "labs", "lab", "clinic", "inhouse", "centre", "center", "lims", "ehospital",
+    "his", "exports", "export", "it", "cell", "research", "data",
+    "january", "february", "march", "april", "may", "june",
     "july", "august", "september", "october", "november", "december", "jan", "feb", "mar",
     "apr", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "mon", "tue", "wed", "thu",
-    "fri", "sat", "sun", "koi", "problem", "ho", "to", "call", "karo", "lena", "hai",
-    "ka", "ki", "ke", "ko", "se", "ne", "ab", "bhi", "high", "raat", "theek", "aayi",
-    "neend", "li", "diya", "chal", "phir", "sakte", "hain", "khana", "kam", "kha", "rahe",
-    "ulti", "band", "gayi", "dawai", "time", "pe", "le", "sugar", "control", "nahi",
-    "utar", "gaya", "bol", "bola", "bhaiya", "unknown", "unspecified", "completed", "att",
+    "fri", "sat", "sun",
+    # General Hindi/Hinglish pronouns, particles, and symptom descriptors (never person names)
+    "koi", "kuch", "ho", "to", "call", "karo", "lena", "hai", "ka", "ki", "ke", "ko",
+    "se", "ne", "ab", "abhi", "bhi", "high", "theek", "kam", "li", "diya", "rahe", "raha",
+    "rahi", "ulti", "band", "gayi", "time", "pe", "le", "sugar", "control", "nahi",
+    "gaya", "bhaiya", "unknown", "unspecified", "completed", "att",
     "uttar", "pradesh", "up", "india", "in",
-    # Public UP districts / common tehsils (not person names)
-    "lucknow", "sitapur", "hardoi", "barabanki", "bahraich", "sultanpur", "unnao", "raebareli",
-    "rae", "bareli", "lalganj", "dalmau", "salon", "biswan", "misrikh", "mahmudabad",
-    "sandila", "bilgram", "shahabad", "nawabganj", "haidergarh", "nanpara", "kaiserganj",
-    "lambhua", "kadipur", "purwa", "safipur", "hasanganj", "malihabad", "mohanlalganj",
-    "bakshi", "talab",
-    # Devanagari clinical & admin words
+    # Clinical & admin words (English + Devanagari)
     "essential", "primary", "secondary", "chronic", "acute", "severe", "mild", "moderate",
     "stage", "type", "treated", "presentation", "presenting", "review",
     "उच्च", "रक्तचाप", "मधुमेह", "किडनी", "पुरानी", "बीमारी", "रोग", "टाइप", "हृदय",
@@ -154,8 +157,7 @@ CLINICAL_AND_COMMON_WORDS: frozenset[str] = frozenset({
     "बुखार", "खांसी", "चक्कर", "पेट", "दर्द", "दमा", "निमोनिया", "मलेरिया", "टीबी",
     "फेफड़ों", "पेशाब", "संक्रमण", "रेबीज़", "सीओपीडी", "काला", "अज़ार", "ओपीडी", "पर्चा",
     "डिस्चार्ज", "सारांश", "मंदिर", "मस्जिद", "गुरुद्वारा", "गुरुद्वारे", "पंचायत", "भवन",
-    "पास", "पीछे", "सामने", "सीतापुर", "हरदोई", "लखनऊ", "बाराबंकी", "बहराइच",
-    "सुल्तानपुर", "उन्नाव", "रायबरेली", "मिसरिख", "महमूदाबाद", "बिलग्राम", "नवाबगंज",
+    "पास", "पीछे", "सामने",
 })
 
 
@@ -198,6 +200,8 @@ def find_protected_spans(text: str) -> list[tuple[int, int, str]]:
         if "(" in m.group(0) or not _ADDRESS_CONTEXT_HINT_RE.search(line_prefix):
             spans.append((m.start(), m.end(), "ward"))
     for m in _FACILITY_RE.finditer(text):
+        spans.append((m.start(), m.end(), "hospital"))
+    for m in _FACILITY_DEVA_RE.finditer(text):
         spans.append((m.start(), m.end(), "hospital"))
     for m in _DIAGNOSIS_LINE_RE.finditer(text):
         spans.append((m.start(), m.end(), "diagnosis"))

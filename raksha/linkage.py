@@ -172,7 +172,7 @@ def _relatives_match(a: Cluster, b: Cluster) -> bool:
         return False
     if a.relative_sigs & b.relative_sigs:
         return True
-    # Match when one side only has given name ("Salim" vs "Salim Siddiqui", "Kamal" vs "Kamal Rajput")
+    # Match when one side only has given name (e.g. "Tariq" vs "Tariq Siddiqi")
     return bool(a.relative_given & b.relative_given)
 
 
@@ -216,13 +216,8 @@ def can_merge(a: Cluster, b: Cluster, strict_name: bool = True) -> bool:
 
 
 def _is_patient_bearing(ev: RecordEvidence) -> bool:
-    """Distinguish real patient records from clean docs or canary-only misc logs."""
+    """Distinguish real patient records from clean docs, non-patient logs, or multi-patient indexes."""
     if ev.is_clean_doc:
-        return False
-    # Clean non-patient files (e.g. ambulance rows without patient, visitor log, helpdesk)
-    if ev.rel_path.startswith("misc/") and not ev.mrns and not ev.aadhaars and not ev.abhas:
-        return False
-    if ev.rel_path.endswith("visitor_log_ward5.txt"):
         return False
     # Skip multi-patient index/summary docs (>4 distinct MRNs)
     if len(ev.mrns) > 4:

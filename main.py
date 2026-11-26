@@ -12,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from raksha.detect import DatasetLexicon, build_dataset_lexicon, extract_record_evidences
+from raksha.detect import DatasetLexicon, build_dataset_lexicon, compute_file_mdy_hints, extract_record_evidences
 from raksha.ingest import IngestedFile, QuarantineVault, ingest_file
 from raksha.linkage import link_all_records
 from raksha.ner_model import ClassicalNameClassifier
@@ -80,17 +80,18 @@ def run_pipeline(input_dir: Path, output_dir: Path, policy: dict[str, Any], secr
     max_json_depth = int(policy.get("max_json_depth", 128))
     max_shift_days = int(policy.get("date_shift_max_days", 180))
 
-    # Pass 1: Deterministic sorted ingestion + evidence extraction
+    # Pass 1: Deterministic sorted ingestion + pooled origin date-order voting + evidence extraction
     ingested_files: list[IngestedFile] = []
-    evidences = []
-    ev_index_by_key: dict[tuple[str, str], int] = {}
-
     for path in sorted(p for p in input_dir.rglob("*") if p.is_file()):
         rel = path.relative_to(input_dir).as_posix()
         raw = path.read_bytes()
-        ing = ingest_file(rel, raw, max_json_depth=max_json_depth, vault=vault)
-        ingested_files.append(ing)
-        for ev in extract_record_evidences(ing):
+        ingested_files.append(ingest_file(rel, raw, max_json_depth=max_json_depth, vault=vault))
+
+    mdy_hints = compute_file_mdy_hints(ingested_files)
+    evidences = []
+    ev_index_by_key: dict[tuple[str, str], int] = {}
+    for ing in ingested_files:
+        for ev in extract_record_evidences(ing, mdy_hint=mdy_hints.get(ing.rel_path, False)):
             ev_index_by_key[(ev.rel_path, ev.loc)] = len(evidences)
             evidences.append(ev)
 
@@ -143,9 +144,11 @@ def run_pipeline(input_dir: Path, output_dir: Path, policy: dict[str, Any], secr
             continue
 
         out_rel = sanitize_filename(ing.rel_path, lexicon, secret, used_names)
+        f_mdy = mdy_hints.get(ing.rel_path, False)
         if ing.kind in ("csv", "tsv"):
             rendered, recs, ids_n, gen_n = render_csv_tsv(
-                ing, out_rel, ev_index_by_key, linkage, plans, lexicon, ner, mrn_to_psn, name_to_psn, secret, policy
+                ing, out_rel, ev_index_by_key, linkage, plans, lexicon, ner, mrn_to_psn, name_to_psn, secret, policy,
+                file_mdy_hint=f_mdy,
             )
         elif ing.kind in ("json", "fhir"):
             rendered, recs, ids_n, gen_n = render_json_or_fhir(
@@ -153,7 +156,8 @@ def run_pipeline(input_dir: Path, output_dir: Path, policy: dict[str, Any], secr
             )
         else:
             rendered, recs, ids_n, gen_n = render_text(
-                ing, out_rel, ev_index_by_key, linkage, plans, lexicon, ner, policy
+                ing, out_rel, ev_index_by_key, linkage, plans, lexicon, ner, policy,
+                file_mdy_hint=f_mdy,
             )
 
         dest = san_dir / out_rel

@@ -181,10 +181,21 @@ class ClassicalNameClassifier:
         feats = extract_token_features(tokens, idx, text)
         return sum(self.weights.get(k, 0.0) * v for k, v in feats.items())
 
+    def _is_non_person(self, span_text: str, non_person_words: frozenset[str]) -> bool:
+        if not non_person_words:
+            return False
+        norm = normalize_for_match(span_text)
+        if norm in non_person_words:
+            return True
+        if has_devanagari(span_text):
+            return normalize_for_match(transliterate_to_latin(span_text)) in non_person_words
+        return False
+
     def predict_name_spans(
         self,
         text: str,
         protected: list[tuple[int, int, str]],
+        non_person_words: frozenset[str] = frozenset(),
     ) -> list[tuple[int, int, str]]:
         """Return candidate person-name spans [(start, end, script)] from classical ML scoring."""
         if not self.weights or not text.strip():
@@ -194,7 +205,9 @@ class ClassicalNameClassifier:
             return []
 
         eligible = [
-            is_eligible_name_token(tok) and not overlaps_protected(s, e, protected)
+            is_eligible_name_token(tok)
+            and not overlaps_protected(s, e, protected)
+            and not self._is_non_person(tok, non_person_words)
             for tok, s, e in tokens
         ]
         scores = [
@@ -223,7 +236,9 @@ class ClassicalNameClassifier:
                     avg_score = sum(scores[i:j + 1]) / (j - i + 1)
                     if avg_score >= self.threshold * 0.75:
                         s, e = tokens[i][1], tokens[j][2]
-                        if not overlaps_protected(s, e, protected):
+                        while e > s and text[e - 1] in ".,:;":
+                            e -= 1
+                        if e > s and not overlaps_protected(s, e, protected) and not self._is_non_person(text[s:e], non_person_words):
                             script = "deva" if has_devanagari(text[s:e]) else "latin"
                             spans.append((s, e, script))
                         i = j + 1
@@ -234,7 +249,9 @@ class ClassicalNameClassifier:
                 next_cue = i + 1 < n and normalize_for_match(tokens[i + 1][0]).strip(".,:;") in _RIGHT_PERSON_CUES
                 if prev_cue or next_cue:
                     s, e = tokens[i][1], tokens[i][2]
-                    if not overlaps_protected(s, e, protected):
+                    while e > s and text[e - 1] in ".,:;":
+                        e -= 1
+                    if e > s and not overlaps_protected(s, e, protected) and not self._is_non_person(text[s:e], non_person_words):
                         script = "deva" if has_devanagari(text[s:e]) else "latin"
                         spans.append((s, e, script))
             i += 1
