@@ -54,17 +54,18 @@ _PHONE_RE = re.compile(
 # MRN / UHID / IPD / Reg formats (generic medical keywords + unseen uppercase hospital-prefix codes)
 _MRN_CODE_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?:"
-    r"(?i:UHID|IPD|MRN|ADM|PAT|CR|REG|EMR)[-/]?(?:\d{2,4}[-/])*\d{3,10}"
+    r"(?i:UHID|IPD|MRN|ADM|PAT|CR|REG|EMR)[-#/]?(?:\d{2,4}[-/])*\d{3,10}"
     r"|(?i:IP)[-/]\d{2}[-/]\d{4,8}"
-    r"|(?!(?:BL|OPD|POL|INS|TPA|CGHS|ESIC|PMJAY|ICD|LOINC|SNOMED)[-/])"
+    r"|(?!(?:BL|OPD|POL|INS|TPA|CGHS|ESIC|PMJAY|ICD|LOINC|SNOMED)[-#/])"
     r"(?:[A-Z]{2,5}(?:[-/]\d{2,4})?[-/]\d{5,10}"
+    r"|[A-Z]{2,5}#\d{4,10}"
     r"|[A-Z]{2,5}(?:19|20)\d{2}[-/]\d{4,10}"
     r"|[A-Z]{2,5}[-/]\d{2,4}[-/]\d{4,10})"
     r")\b",
 )
 _MRN_ANCHORED_RE = re.compile(
     r"(?:UHID|MRN|IPD(?:\s*No\.?)?|Reg(?:\.?\s*No\.?)?|Patient\s*(?:ID|Ref)|"
-    r"पंजीकरण\s*सं\.?|आईपीडी\s*सं\.?)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9/-]{3,22})",
+    r"पंजीकरण\s*सं\.?|आईपीडी\s*सं\.?)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9/#-]{3,22})",
     re.IGNORECASE,
 )
 
@@ -97,11 +98,12 @@ _AGE_SEX_TEXT_RE = re.compile(
 
 # Address elements (Latin & Devanagari)
 _HOUSE_RE = re.compile(
-    r"(?:\b(?:H\.?\s*No\.?|House(?:\s*No\.?)?|Makan(?:\s*No\.?)?)|मकान\s*नं\.?|घर\s*नं\.?)\s*[:#\-]?\s*\d+[A-Za-z0-9/-]*",
+    r"(?:\b(?:H\.?\s*No\.?|House(?:\s*No\.?)?|Makan(?:\s*No\.?)?|Flat(?:\s*No\.?)?|Plot(?:\s*No\.?)?|Room(?:\s*No\.?)?|Door(?:\s*No\.?)?)|मकान\s*नं\.?|घर\s*नं\.?)\s*[:#\-]?\s*\d+[A-Za-z0-9/-]*",
     re.IGNORECASE,
 )
 _MOHALLA_LATIN_RE = re.compile(
     r"\b(?:Mohalla|Colony|Nagar|Basti|Tola)\s+[A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+){0,3}"
+    r"|\b[A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+){0,2}\s+(?:Nagar|Colony|Vihar|Enclave|Basti)\b"
     r"|\bMohalla\s+[A-Za-z]+(?:\s+[A-Za-z]+){0,3}",
     re.IGNORECASE,
 )
@@ -117,8 +119,11 @@ _LANDMARK_DEVA_RE = re.compile(
     r"[\u0900-\u097f]+(?:\s+[\u0900-\u097f]+){0,3}\s+के\s+(?:पास|पीछे|सामने|नज़दीक)",
 )
 _VILLAGE_LATIN_RE = re.compile(
-    r"\b(?:Vill\.?|Village|Gram)\s*[:\-]?\s*([A-Z][a-zA-Z]+(?:\s+(?:Kalan|Khurd|Buzurg|[A-Z][a-zA-Z]+)){0,2})",
+    r"\b(?:Vill\.|(?:Village|Vill|Gram)\b)\s*[:\-]?\s*([A-Z][a-zA-Z]+(?:\s+(?:Kalan|Khurd|Buzurg|[A-Z][a-zA-Z]+)){0,2})",
     re.IGNORECASE,
+)
+_ADDR_LOC_TAIL_RE = re.compile(
+    r"(?im)^[ \t]*(?:Address|पता)\s*:\s*[^,\n]+,\s*([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+){0,2})\s*,\s*(?:Tehsil|Taluka|Distt?\.?|District)\b",
 )
 _VILLAGE_DEVA_RE = re.compile(
     r"(?:ग्राम|गाँव|गांव)[ \t]*[:\-]?[ \t]*([\u0900-\u097f]+(?:[ \t]+[\u0900-\u097f]+){0,2})",
@@ -156,8 +161,9 @@ _PATIENT_LABEL_DEVA_RE = re.compile(
     rf"(?:(?:मरीज़\s*का\s*नाम|मरीज\s*का\s*नाम|रोगी\s*का\s*नाम|(?<!का\s)नाम)\s*[:\-]?|(?:मरीज़|मरीज|रोगी)\s*[:\-])[ \t]*({_DEVA_NAME_SEQ})",
 )
 _RELATIVE_LABEL_LATIN_RE = re.compile(
-    rf"(?:\b(?:S/o|D/o|W/o|C/O|S\.o\.|D\.o\.|W\.o\.|Attendant(?:\s*Name)?|Guardian(?:\s*Name)?|"
-    rf"Father(?:'s)?\s*Name|Mother(?:'s)?\s*Name|Husband(?:'s)?\s*Name|Relative(?:\s*Name)?)\s*[:\-]?\s*)"
+    rf"(?:\b(?:(?:Attendant|Guardian|Relative)(?:\s*Name)?\s+)?(?:S/o|D/o|W/o|C/O|S\.o\.|D\.o\.|W\.o\.)|"
+    rf"\b(?:Attendant(?:\s*Name)?|Guardian(?:\s*Name)?|"
+    rf"Father(?:'s)?\s*Name|Mother(?:'s)?\s*Name|Husband(?:'s)?\s*Name|Relative(?:\s*Name)?))\s*[:\-]?\s*"
     rf"({_LATIN_NAME_SEQ})",
     re.IGNORECASE,
 )
@@ -483,11 +489,12 @@ def classify_field_name(name: str) -> str | None:
     if any(w in k_clean for w in ("pmjay", "policy", "insurance")):
         return "INSURANCE_ID"
     if k_clean in {
-        "uhid", "mrn", "ipd", "ipd_no", "patient_id", "patientid", "patient_ref",
-        "reg_no", "regno", "reg_id", "regid", "beneficiary_id", "hospital_uhid",
+        "uhid", "mrn", "mrn_no", "ipd", "ipd_no", "patient_id", "patientid", "patient_ref",
+        "patcode", "pat_code", "patient_code", "reg_no", "regno", "reg_id", "regid",
+        "beneficiary_id", "hospital_uhid", "panjikaran_sankhya",
     }:
         return "MRN"
-    if any(w in k_clean for w in ("mobile", "phone", "callback", "contact", "tel", "cell")):
+    if any(w in k_clean for w in ("mobile", "phone", "callback", "contact", "tel", "cell", "doorbhash")):
         return "PHONE"
     if "mail" in k_clean:
         return "EMAIL"
@@ -505,9 +512,10 @@ def classify_field_name(name: str) -> str | None:
     if (
         k_clean in {
             "patient_name", "patient_s_name", "pt_name", "naam", "full_name", "beneficiary_name",
-            "first_name", "firstname", "last_name", "lastname", "subject_name", "subject_person",
+            "first_name", "firstname", "last_name", "lastname", "surname", "given_name", "givenname",
+            "family_name", "familyname", "fname", "lname", "subject_name", "subject_person",
             "person_name", "resident_name", "member_name", "applicant_name", "client_name",
-            "rogi_naam", "mareez_naam",
+            "rogi_naam", "mareez_naam", "rogi_ka_naam",
         }
         or ("patient" in k_clean and "name" in k_clean)
         or ("beneficiary" in k_clean and "name" in k_clean)
@@ -517,11 +525,11 @@ def classify_field_name(name: str) -> str | None:
         )
     ):
         return "PATIENT_NAME"
-    if k_words & {"relative", "guardian", "father", "mother", "husband", "spouse", "pita", "pati"} or any(
-        w in k_clean for w in ("relative", "guardian", "father", "mother", "husband", "spouse")
+    if k_words & {"relative", "guardian", "father", "mother", "husband", "spouse", "pita", "pati", "abhibhavak", "nextofkin"} or any(
+        w in k_clean for w in ("relative", "guardian", "father", "mother", "husband", "spouse", "nextofkin", "next_of_kin")
     ):
         return "RELATIVE_NAME"
-    if any(w in k_clean for w in ("source_path", "exported_by", "file_path")):
+    if any(w in k_clean for w in ("source_path", "exported_by", "file_path", "file_origin", "origin_path", "export_path", "raw_path", "src_path")):
         return "METADATA_PATH"
     if k_clean in {"reviewed_by", "treated_by", "examined_by", "ordered_by", "prescribed_by"}:
         return None
@@ -535,7 +543,7 @@ def classify_field_name(name: str) -> str | None:
         return "TEHSIL"
     if any(w in k_clean for w in ("district", "jila", "distt")):
         return "DISTRICT"
-    if k_clean in {"pin", "pin_code", "pincode", "zip", "postal_code", "postalcode"}:
+    if k_clean in {"pin", "pin_code", "pincode", "zip", "postal", "postal_code", "postalcode"}:
         return "PIN"
     if any(w in k_clean for w in ("address", "street", "pata", "mohalla", "landmark")):
         return "ADDRESS"
@@ -872,9 +880,17 @@ def extract_text_evidence(text: str, ev: RecordEvidence, mdy_hint: bool = False)
             if nm:
                 ev.patient_names.append(nm)
     for m in _VILLAGE_LATIN_RE.finditer(text):
-        ev.villages.append(_clean_captured_name(m.group(1)))
+        v = _clean_captured_name(m.group(1))
+        if v:
+            ev.villages.append(v)
+    for m in _ADDR_LOC_TAIL_RE.finditer(text):
+        v = _clean_captured_name(m.group(1))
+        if v:
+            ev.villages.append(v)
     for m in _VILLAGE_DEVA_RE.finditer(text):
-        ev.villages.append(_clean_captured_name(m.group(1)))
+        v = _clean_captured_name(m.group(1))
+        if v:
+            ev.villages.append(v)
     for m in _TEHSIL_LATIN_RE.finditer(text):
         t_val = re.sub(r"^(?:Tehsil|Taluka|Block)\s*[:\-]?\s*", "", m.group(0), flags=re.I).strip()
         if t_val:
@@ -1166,9 +1182,9 @@ def extract_record_evidences(ingested: IngestedFile, mdy_hint: bool | None = Non
                     if g:
                         ev.genders.add(g)
                 elif role == "PATIENT_NAME":
-                    if "first" in hlow:
+                    if "first" in hlow or "given" in hlow or "fname" in hlow:
                         fn_parts.append(val)
-                    elif "last" in hlow:
+                    elif "last" in hlow or "surname" in hlow or "family" in hlow or "lname" in hlow:
                         ln_parts.append(val)
                     else:
                         ev.patient_names.append(val)
@@ -1188,7 +1204,13 @@ def extract_record_evidences(ingested: IngestedFile, mdy_hint: bool | None = Non
                     elif val.lower() == "s/o":
                         ev.genders.add("M")
                 elif role == "VILLAGE":
-                    ev.villages.append(val)
+                    # Clean accidental house/ward prefixes if column mixes address + village
+                    parts = [p.strip() for p in val.split(",") if p.strip()]
+                    cand_v = parts[-1] if parts else val
+                    cand_v = _HOUSE_RE.sub("", cand_v)
+                    cand_v = _ADDR_WARD_RE.sub("", cand_v).strip(" ,-")
+                    if cand_v:
+                        ev.villages.append(cand_v)
                 elif role == "TEHSIL":
                     ev.tehsils.append(val)
                 elif role == "DISTRICT":
@@ -1640,6 +1662,8 @@ class TextScrubber:
         for m in _LANDMARK_DEVA_RE.finditer(text):
             reps.append((m.start(), m.end(), "[LANDMARK]"))
         for m in _VILLAGE_LATIN_RE.finditer(text):
+            reps.append((m.start(1), m.end(1), "[VILLAGE]"))
+        for m in _ADDR_LOC_TAIL_RE.finditer(text):
             reps.append((m.start(1), m.end(1), "[VILLAGE]"))
         for m in _VILLAGE_DEVA_RE.finditer(text):
             reps.append((m.start(1), m.end(1), "[VILLAGE]"))

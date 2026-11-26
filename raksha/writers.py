@@ -435,8 +435,8 @@ def _scrub_json_node(
                 sval = v.strip()
                 if not sval:
                     out_dict[new_k] = v
-                elif role == "METADATA_PATH":
-                    out_dict[new_k] = _scrub_metadata_path(v)
+                elif role == "METADATA_PATH" or re.match(r"^(?:[A-Za-z]:\\|/(?:home|var|tmp|opt|data|exports|mnt)/)", sval):
+                    out_dict[new_k] = scrubber.scrub_text(_scrub_metadata_path(v), decode_b64=False)
                     counters["ids"] += 1
                 elif role == "MRN":
                     out_dict[new_k] = psn if psn else "[MRN]"

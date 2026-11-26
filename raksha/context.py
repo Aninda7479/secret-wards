@@ -63,7 +63,9 @@ _FACILITY_RE = re.compile(
     r"\b(?:[A-Z][a-zA-Z'-]+\s+){1,4}"
     r"(?:(?i:Multispeciality\s+Hospital|Charitable\s+Hospital|"
     r"In-?house\s+Lab(?:oratory)?|Medical\s+Cent(?:re|er)|Health\s+Cent(?:re|er)|"
-    r"Nursing\s+Home|Hospital|Seva\s+Sadan|Diagnostics|Pathology|Labs?|Clinic)"
+    r"Gramin\s+Kendra|Swasthya\s+Kendra|Apex\s+Institute|Medical\s+Institute|"
+    r"Medical\s+College|Medical\s+Trust|Polyclinic|"
+    r"Nursing\s+Home|Hospital|Seva\s+Sadan|Diagnostics|Pathology|Labs?|Clinic|Kendra|Institute)"
     r"|(?i:District\s+Hospital)(?:\s+[A-Z][a-zA-Z-]+)?)"
     r"(?:\s*\([A-Z][a-zA-Z\s-]{2,30}\))?",
 )
@@ -135,6 +137,7 @@ CLINICAL_AND_COMMON_WORDS: frozenset[str] = frozenset({
     "observation", "medication", "request", "practitioner", "organization", "document",
     "multispeciality", "charitable", "district", "diagnostics", "pathology",
     "labs", "lab", "clinic", "inhouse", "centre", "center", "lims", "ehospital",
+    "gramin", "kendra", "institute", "apex", "polyclinic", "trust", "anganwadi", "vertigo",
     "his", "exports", "export", "it", "cell", "research", "data",
     "january", "february", "march", "april", "may", "june",
     "july", "august", "september", "october", "november", "december", "jan", "feb", "mar",
