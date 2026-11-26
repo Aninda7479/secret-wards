@@ -564,8 +564,31 @@ def render_json_or_fhir(
         scrubber = _make_scrubber(lexicon, ner, psn, shift, False, plan, policy)
 
         age_band_str = None
-        if cid is not None and linkage.clusters[cid].ages:
+        age_val: int | None = None
+        ref_date = dt.date(2026, 1, 1)
+        if isinstance(data.get("timestamp"), str):
+            d_ts, _ = parse_date_hint(data["timestamp"][:10])
+            if d_ts:
+                ref_date = d_ts
+        for ent in data.get("entry") or []:
+            r = ent.get("resource") if isinstance(ent, dict) else None
+            if isinstance(r, dict) and r.get("resourceType") == "Composition" and isinstance(r.get("date"), str):
+                d_c, _ = parse_date_hint(r["date"][:10])
+                if d_c:
+                    ref_date = d_c
+                    break
+        for ent in data.get("entry") or []:
+            r = ent.get("resource") if isinstance(ent, dict) else None
+            if isinstance(r, dict) and r.get("resourceType") == "Patient" and isinstance(r.get("birthDate"), str):
+                d_dob, _ = parse_date_hint(r["birthDate"][:10])
+                if d_dob:
+                    calc_age = ref_date.year - d_dob.year - ((ref_date.month, ref_date.day) < (d_dob.month, d_dob.day))
+                    if 0 <= calc_age <= 120:
+                        age_val = calc_age
+                break
+        if age_val is None and cid is not None and linkage.clusters[cid].ages:
             age_val = max(linkage.clusters[cid].ages)
+        if age_val is not None:
             w = plan.age_band_width if plan else int(policy.get("age_band_years", 5))
             cap = plan.elderly_cap if plan else int(policy.get("elderly_cap_age", 80))
             age_band_str = format_age_band(age_val, width=w, elderly_cap=cap)

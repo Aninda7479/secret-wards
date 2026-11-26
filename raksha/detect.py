@@ -68,16 +68,22 @@ _MRN_ANCHORED_RE = re.compile(
 )
 
 # Dates & DOBs
+_MONTHS_PATTERN = (
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December|"
+    r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept|Sep|Oct|Nov|Dec)"
+)
 _DOB_ANCHORED_RE = re.compile(
-    r"(?:DOB|D\.O\.B\.?|Birth\s*Date|Date\s*of\s*Birth|Janm\s*Tithi|जन्म\s*तिथि)\s*[:\-]?\s*"
-    r"(\d{1,4}[-/.]\d{1,2}[-/.]\d{2,4})",
+    rf"(?:DOB|D\.O\.B\.?|Birth\s*Date|Date\s*of\s*Birth|Janm\s*Tithi|जन्म\s*तिथि)[ \t]*[:\-]?[ \t]*"
+    rf"(\d{{1,4}}[-/.]\d{{1,2}}[-/.]\d{{2,4}}"
+    rf"|\d{{1,2}}[ \t/-]+{_MONTHS_PATTERN}[ \t/-]+\d{{2,4}}"
+    rf"|{_MONTHS_PATTERN}\.?[ \t]+\d{{1,2}}(?:st|nd|rd|th)?,?[ \t]+\d{{4}})",
     re.IGNORECASE,
 )
 _DATE_TOKEN_RE = re.compile(
-    r"\b(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)?)?\b"
-    r"|\b(\d{1,2})([-/.])(\d{1,2})\3(\d{2,4})\b"
-    r"|\b(\d{1,2})\s+(January|February|March|April|May|June|July|August|September|October|November|December|"
-    r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b(?:\s+(\d{4}))?",
+    rf"\b\d{{4}}(?P<_sep1>[-/])\d{{1,2}}(?P=_sep1)\d{{1,2}}(?:T\d{{2}}:\d{{2}}:\d{{2}}(?:[+-]\d{{2}}:\d{{2}}|Z)?)?\b"
+    rf"|\b\d{{1,2}}(?P<_sep2>[-/.])\d{{1,2}}(?P=_sep2)\d{{2,4}}\b"
+    rf"|\b\d{{1,2}}[ \t/-]+{_MONTHS_PATTERN}\b(?:[ \t/-]+\d{{2,4}}\b)?"
+    rf"|\b{_MONTHS_PATTERN}\.?[ \t]+\d{{1,2}}(?:st|nd|rd|th)?,?[ \t]+\d{{4}}\b",
     re.IGNORECASE,
 )
 
@@ -99,7 +105,7 @@ _MOHALLA_LATIN_RE = re.compile(
     re.IGNORECASE,
 )
 _MOHALLA_DEVA_RE = re.compile(
-    r"मोहल्ला\s+[\u0900-\u097f]+(?:\s+[\u0900-\u097f]+){0,3}",
+    r"मोहल्ला[ \t]+[\u0900-\u097f]+(?:[ \t]+[\u0900-\u097f]+){0,3}",
 )
 _ADDR_WARD_RE = re.compile(r"\bWard\s+\d+\b", re.IGNORECASE)
 _LANDMARK_LATIN_RE = re.compile(
@@ -114,14 +120,14 @@ _VILLAGE_LATIN_RE = re.compile(
     re.IGNORECASE,
 )
 _VILLAGE_DEVA_RE = re.compile(
-    r"(?:ग्राम|गाँव|गांव)\s*[:\-]?\s*([\u0900-\u097f]+(?:\s+[\u0900-\u097f]+){0,2})",
+    r"(?:ग्राम|गाँव|गांव)[ \t]*[:\-]?[ \t]*([\u0900-\u097f]+(?:[ \t]+[\u0900-\u097f]+){0,2})",
 )
 _TEHSIL_LATIN_RE = re.compile(
-    r"\b(?:Tehsil|Taluka|Block)\s*[:\-]?\s*[A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+){0,2}",
+    r"\b(?:Tehsil|Taluka|Block)[ \t]*[:\-]?[ \t]*[A-Z][a-zA-Z]+(?:[ \t]+[A-Z][a-zA-Z]+){0,2}",
     re.IGNORECASE,
 )
 _TEHSIL_DEVA_RE = re.compile(
-    r"तहसील\s*[:\-]?\s*[\u0900-\u097f]+(?:\s+[\u0900-\u097f]+){0,2}",
+    r"तहसील[ \t]*[:\-]?[ \t]*[\u0900-\u097f]+(?:[ \t]+[\u0900-\u097f]+){0,2}",
 )
 _PIN_RE = re.compile(r"(?<!\d)[1-8]\d{5}(?!\d)")
 
@@ -130,8 +136,8 @@ _LATIN_NAME_SEQ = r"[A-Z][A-Za-z.'-]*(?:[ \t]+[A-Z][A-Za-z.'-]*){0,3}"
 _DEVA_NAME_SEQ = r"[\u0900-\u097f]+(?:[ \t]+[\u0900-\u097f]+){0,3}"
 
 _PATIENT_LABEL_LATIN_RE = re.compile(
-    rf"(?:Patient(?:'s)?\s*Name|Pt\.?\s*Name|Full\s*Name|(?<![A-Za-z])Name|Report\s+of|"
-    rf"OPD\s+note\s+for|Note\s+for|Referral)\s*[:\-]?\s*"
+    rf"(?:(?:Patient(?:'s)?\s*Name|Pt\.?\s*Name|Full\s*Name|(?<![A-Za-z])Name|Report\s+of|"
+    rf"OPD\s+note\s+for|Note\s+for|Referral)\s*[:\-]?|\bPatient\s*[:\-])[ \t]*"
     rf"({_LATIN_NAME_SEQ})",
     re.IGNORECASE,
 )
@@ -145,7 +151,7 @@ _VISITOR_LINE_RE = re.compile(
     r"(?im)^\d{1,2}:\d{2}\s*-\s*([A-Z][A-Za-z.'-]+(?:[ \t]+[A-Z][A-Za-z.'-]+){0,3})\s*\(\s*(?:attendant|visitor|relative)",
 )
 _PATIENT_LABEL_DEVA_RE = re.compile(
-    rf"(?:मरीज़\s*का\s*नाम|रोगी\s*का\s*नाम|(?<!का\s)नाम)\s*[:\-]?\s*({_DEVA_NAME_SEQ})",
+    rf"(?:(?:मरीज़\s*का\s*नाम|मरीज\s*का\s*नाम|रोगी\s*का\s*नाम|(?<!का\s)नाम)\s*[:\-]?|(?:मरीज़|मरीज|रोगी)\s*[:\-])[ \t]*({_DEVA_NAME_SEQ})",
 )
 _RELATIVE_LABEL_LATIN_RE = re.compile(
     rf"(?:\b(?:S/o|D/o|W/o|C/O|S\.o\.|D\.o\.|W\.o\.|Attendant(?:\s*Name)?|Guardian(?:\s*Name)?|"
@@ -191,10 +197,115 @@ _AGE_SLASH_NAME_RE = re.compile(
 )
 
 _B64_RE = re.compile(r"[A-Za-z0-9+/]{24,}={0,2}")
+_HEX_RE = re.compile(r"\b(?=[0-9a-fA-F]*[a-fA-F])(?:[0-9a-fA-F]{2}){10,}\b")
+_UNICODE_ESC_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4})+")
+_HEX_ESC_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){4,}")
+_PCT_ESC_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
+_HTML_ENTITY_RE = re.compile(r"&nbsp;|&#(\d+);|&#x([0-9a-fA-F]+);", re.IGNORECASE)
+_HAS_OBFUSCATED_RE = re.compile(
+    r"\\u[0-9a-fA-F]{4}|(?:\\x[0-9a-fA-F]{2}){4,}|%[0-9a-fA-F]{2}|&nbsp;|&#x?[0-9a-fA-F]+;|"
+    r"[A-Za-z0-9+/]{24,}={0,2}|\b(?=[0-9a-fA-F]*[a-fA-F])(?:[0-9a-fA-F]{2}){10,}\b|\u200b|\xa0"
+)
+_SAFE_SINGLE_PCT = frozenset({"%20", "%2B", "%2C", "%2D", "%2E", "%2F", "%3A", "%40"})
+
+
+def _decode_obfuscated_inline(text: str) -> str:
+    """Decode inline obfuscation layers (\\uXXXX, \\xXX, URL %XX, HTML numeric/&nbsp;, zero-width/NBSP)."""
+    if not text:
+        return text
+    if "\u200b" in text or "\xa0" in text:
+        text = text.replace("\u200b", "").replace("\xa0", " ")
+    if "\\u" in text:
+        def _u_repl(m: re.Match[str]) -> str:
+            raw = m.group(0)
+            try:
+                dec = raw.encode("ascii").decode("unicode_escape")
+            except UnicodeDecodeError:
+                return raw
+            if not dec or any((ord(c) < 32 and c not in "\r\n\t") or ord(c) in {34, 38, 39, 60, 62} for c in dec):
+                return raw
+            return dec
+
+        text = _UNICODE_ESC_RE.sub(_u_repl, text)
+    if "\\x" in text:
+        def _x_repl(m: re.Match[str]) -> str:
+            raw = m.group(0)
+            try:
+                dec = bytes.fromhex(raw.replace("\\x", "")).decode("utf-8", errors="strict")
+            except ValueError:
+                return raw
+            if not dec or not all(ch.isprintable() or ch in "\r\n\t" for ch in dec):
+                return raw
+            return dec
+
+        text = _HEX_ESC_RE.sub(_x_repl, text)
+    if "%" in text:
+        def _pct_repl(m: re.Match[str]) -> str:
+            raw = m.group(0)
+            if len(raw) == 3 and raw.upper() not in _SAFE_SINGLE_PCT:
+                s, e = m.start(), m.end()
+                left_a = s > 0 and text[s - 1].isalpha()
+                right_a = e < len(text) and text[e].isalpha()
+                if not (left_a or right_a):
+                    return raw
+            try:
+                dec = bytes.fromhex(raw.replace("%", "")).decode("utf-8", errors="strict")
+            except ValueError:
+                return raw
+            if not dec or not all(ch.isprintable() for ch in dec):
+                return raw
+            return dec
+
+        text = _PCT_ESC_RE.sub(_pct_repl, text)
+    if "&" in text:
+        def _html_repl(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            if tok.lower() == "&nbsp;":
+                return " "
+            num_s, hex_s = m.group(1), m.group(2)
+            cp = int(num_s, 10) if num_s else int(hex_s, 16)
+            if cp == 160:
+                return " "
+            if cp < 32 or cp > 0x10FFFF or cp in {34, 38, 39, 60, 62}:
+                return tok
+            ch = chr(cp)
+            return ch if ch.isprintable() else tok
+
+        text = _HTML_ENTITY_RE.sub(_html_repl, text)
+    return text
+
+
+def _extract_printable_payloads(text: str) -> str:
+    """Return decoded inline/base64/hex printable segments for Pass-1 evidence extraction."""
+    parts: list[str] = []
+    inline = _decode_obfuscated_inline(text)
+    if inline != text:
+        parts.append(inline)
+    for src in (text, inline):
+        for m in _B64_RE.finditer(src):
+            tok = m.group(0)
+            try:
+                raw = base64.b64decode(tok + "=" * (-len(tok) % 4), validate=False)
+                dec = raw.decode("utf-8", errors="strict")
+            except (binascii.Error, UnicodeDecodeError, ValueError):
+                continue
+            if dec and sum(ch.isprintable() or ch in "\r\n\t" for ch in dec) / len(dec) >= 0.90 and any(c.isalpha() for c in dec):
+                parts.append(_decode_obfuscated_inline(dec))
+        for m in _HEX_RE.finditer(src):
+            tok = m.group(0)
+            try:
+                dec = bytes.fromhex(tok).decode("utf-8", errors="strict")
+            except ValueError:
+                continue
+            if dec and all(ch.isprintable() or ch in "\r\n\t" for ch in dec) and any(c.isalpha() for c in dec):
+                parts.append(_decode_obfuscated_inline(dec))
+    return "\n".join(parts)
+
+
 _MONTH_MAP = {
     "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
     "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
-    "august": 8, "aug": 8, "september": 9, "sep": 9, "october": 10, "oct": 10,
+    "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9, "october": 10, "oct": 10,
     "november": 11, "nov": 11, "december": 12, "dec": 12,
 }
 
@@ -218,13 +329,24 @@ def _clean_captured_name(raw: str) -> str:
     return " ".join(parts)
 
 
+_FULL_MONTHS = frozenset({
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december",
+})
+
+
 def parse_date_hint(val: str, mdy_hint: bool = False) -> tuple[dt.date | None, str]:
     """Parse date string, returning (date_obj, format_tag)."""
     s = fold_digits(val.strip())
-    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:T.*)?$", s)
+    m = re.match(r"^(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?:T.*)?$", s)
     if m:
+        y, sep, mon, day = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4))
+        if not (1900 <= y <= 2099):
+            return None, ""
         try:
-            return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))), "iso"
+            d = dt.date(y, mon, day)
+            tag = "iso" if (sep == "-" and len(m.group(3)) == 2 and len(m.group(4)) == 2) else f"ymd:{sep}"
+            return d, tag
         except ValueError:
             return None, ""
     m = re.match(r"^(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})$", s)
@@ -250,13 +372,40 @@ def parse_date_hint(val: str, mdy_hint: bool = False) -> tuple[dt.date | None, s
             return dt.date(y, mon, day), tag
         except ValueError:
             return None, ""
-    m = re.match(r"^(\d{1,2})\s+([A-Za-z]+)(?:\s+(\d{4}))?$", s)
-    if m and m.group(2).lower() in _MONTH_MAP:
+    m = re.match(r"^(\d{1,2})([ \t/-]+)([A-Za-z]+)(?:([ \t/-]+)(\d{2,4}))?$", s)
+    if m and m.group(3).lower() in _MONTH_MAP:
         day = int(m.group(1))
-        mon = _MONTH_MAP[m.group(2).lower()]
-        yr = int(m.group(3)) if m.group(3) else 2026
+        m_low = m.group(3).lower()
+        mon = _MONTH_MAP[m_low]
+        raw_sep = m.group(2).strip()
+        sep = raw_sep[0] if raw_sep else " "
+        style = "full" if m_low in _FULL_MONTHS else "abbr"
+        yr_str = m.group(5)
+        if yr_str:
+            yr = int(yr_str)
+            two_digit = len(yr_str) == 2
+            if two_digit:
+                yr += 2000 if yr <= 50 else 1900
+            yr_tag = "2" if two_digit else "4"
+        else:
+            yr = 2026
+            yr_tag = "0"
         try:
-            return dt.date(yr, mon, day), f"dmonth:{'4' if m.group(3) else '0'}"
+            return dt.date(yr, mon, day), f"dmonth:{sep}:{style}:{yr_tag}"
+        except ValueError:
+            return None, ""
+    m = re.match(r"^([A-Za-z]+)\.?[ \t]+(\d{1,2})(?:st|nd|rd|th)?(,?[ \t]+)(\d{4})$", s)
+    if m and m.group(1).lower() in _MONTH_MAP:
+        m_low = m.group(1).lower()
+        mon = _MONTH_MAP[m_low]
+        day = int(m.group(2))
+        yr = int(m.group(4))
+        if not (1900 <= yr <= 2099):
+            return None, ""
+        style = "full" if m_low in _FULL_MONTHS else "abbr"
+        comma_f = "1" if "," in m.group(3) else "0"
+        try:
+            return dt.date(yr, mon, day), f"mdyword:{style}:{comma_f}"
         except ValueError:
             return None, ""
     return None, ""
@@ -269,6 +418,9 @@ def format_shifted_date(d: dt.date, orig: str, tag: str) -> str:
         if "T" in orig:
             return iso + orig[orig.index("T"):]
         return iso
+    if tag.startswith("ymd:"):
+        sep = tag.split(":", 1)[1]
+        return f"{d.year:04d}{sep}{d.month:02d}{sep}{d.day:02d}"
     if tag.startswith(("dmy:", "mdy:")):
         order, sep, yr_len = tag.split(":")
         yr = f"{d.year % 100:02d}" if yr_len == "2" else f"{d.year:04d}"
@@ -276,9 +428,19 @@ def format_shifted_date(d: dt.date, orig: str, tag: str) -> str:
             return f"{d.month:02d}{sep}{d.day:02d}{sep}{yr}"
         return f"{d.day:02d}{sep}{d.month:02d}{sep}{yr}"
     if tag.startswith("dmonth:"):
-        has_yr = tag.endswith(":4")
-        mon_name = d.strftime("%B")
-        return f"{d.day} {mon_name} {d.year}" if has_yr else f"{d.day} {mon_name}"
+        _, sep, style, yr_tag = tag.split(":", 3)
+        mon_name = d.strftime("%B" if style == "full" else "%b")
+        day_s = f"{d.day:02d}" if sep in ("-", "/") else str(d.day)
+        if yr_tag == "4":
+            return f"{day_s}{sep}{mon_name}{sep}{d.year:04d}"
+        if yr_tag == "2":
+            return f"{day_s}{sep}{mon_name}{sep}{d.year % 100:02d}"
+        return f"{day_s}{sep}{mon_name}"
+    if tag.startswith("mdyword:"):
+        _, style, comma_f = tag.split(":", 2)
+        mon_name = d.strftime("%B" if style == "full" else "%b")
+        csep = ", " if comma_f == "1" else " "
+        return f"{mon_name} {d.day}{csep}{d.year:04d}"
     return d.isoformat()
 
 
@@ -295,7 +457,9 @@ def classify_field_name(name: str) -> str | None:
         "drug", "strength", "form", "category", "schedule", "test", "loinc", "unit",
         "ref_range", "reference_range", "result", "value", "diagnosis", "procedure",
         "package", "package_code", "amount", "amount_inr", "status", "department",
-        "doctor", "ref_doctor", "referred_by", "hospital", "ward", "vitals",
+        "doctor", "doctor_name", "physician", "clinician", "ref_doctor", "referred_by",
+        "hospital", "ward", "ward_no", "bed_no", "vitals", "specimen", "medication",
+        "dosage", "condition", "complaint", "outcome", "disposition",
         "rx", "complaints", "history", "system", "resource_type", "resourcetype",
         "code", "display", "clinical_status", "clinicalstatus", "intent", "authored_on",
         "lab", "report_type", "export", "type", "title", "week", "beds", "occupied",
@@ -333,12 +497,22 @@ def classify_field_name(name: str) -> str | None:
         return "GENDER"
     if k_clean in {"relation"}:
         return "RELATION"
-    if k_clean in {
-        "patient_name", "patient_s_name", "pt_name", "naam", "full_name", "beneficiary_name",
-        "first_name", "firstname", "last_name", "lastname",
-    } or ("patient" in k_clean and "name" in k_clean) or ("beneficiary" in k_clean and "name" in k_clean):
-        return "PATIENT_NAME"
     k_words = set(k_clean.split("_"))
+    if (
+        k_clean in {
+            "patient_name", "patient_s_name", "pt_name", "naam", "full_name", "beneficiary_name",
+            "first_name", "firstname", "last_name", "lastname", "subject_name", "subject_person",
+            "person_name", "resident_name", "member_name", "applicant_name", "client_name",
+            "rogi_naam", "mareez_naam",
+        }
+        or ("patient" in k_clean and "name" in k_clean)
+        or ("beneficiary" in k_clean and "name" in k_clean)
+        or (
+            bool(k_words & {"patient", "beneficiary", "subject", "resident", "member", "applicant", "client", "rogi", "mareez"})
+            and bool(k_words & {"name", "naam", "person"})
+        )
+    ):
+        return "PATIENT_NAME"
     if k_words & {"relative", "guardian", "father", "mother", "husband", "spouse", "pita", "pati"} or any(
         w in k_clean for w in ("relative", "guardian", "father", "mother", "husband", "spouse")
     ):
@@ -361,9 +535,35 @@ def classify_field_name(name: str) -> str | None:
         return "PIN"
     if any(w in k_clean for w in ("address", "street", "pata", "mohalla", "landmark")):
         return "ADDRESS"
-    if any(w in k_clean for w in ("date", "registered", "collected", "reported")):
+    if (
+        any(w in k_clean for w in ("date", "registered", "collected", "reported", "tarikh", "tithi", "visit_on", "seen_at"))
+        or k_clean in {"admission", "admitted", "discharge", "discharged"}
+        or k_clean.endswith("_dt")
+    ):
         return "DATE"
     return None
+
+
+def _looks_like_person_cell(val: str) -> bool:
+    s = val.strip()
+    if not (4 <= len(s) <= 45) or any(ch.isdigit() for ch in s):
+        return False
+    if any(c in s for c in ("@", "/", "\\", ":", ";", "(", ")", "[", "]", "=", ",")):
+        return False
+    if _FACILITY_RE.search(s) or _FACILITY_DEVA_RE.search(s):
+        return False
+    toks = [t for t in s.split() if t]
+    if not (2 <= len(toks) <= 4):
+        return False
+    if has_devanagari(s):
+        if not all(has_devanagari(t) and len(t) >= 2 for t in toks):
+            return False
+        lat_toks = [normalize_for_match(transliterate_to_latin(t)) for t in toks]
+        return not any(lt in CLINICAL_AND_COMMON_WORDS for lt in lat_toks)
+    if not all(t[0].isupper() and not t.isupper() and t.replace(".", "").isalpha() and len(t) >= 2 for t in toks):
+        return False
+    norm_toks = [normalize_for_match(t) for t in toks]
+    return not any(nt in CLINICAL_AND_COMMON_WORDS for nt in norm_toks)
 
 
 def infer_column_roles_from_values(header: list[str], body: list[list[str]]) -> list[str | None]:
@@ -395,6 +595,18 @@ def infer_column_roles_from_values(header: list[str], body: list[list[str]]) -> 
             roles[ci] = "PIN"
         elif sum(1 for v in vals if parse_date_hint(v)[0] is not None) / n >= 0.5:
             roles[ci] = "DATE"
+
+    for ci in range(n_cols):
+        if roles[ci] is not None:
+            continue
+        vals = [row[ci].strip() for row in body[:50] if ci < len(row) and row[ci].strip()]
+        if not vals:
+            continue
+        n = len(vals)
+        if sum(1 for v in vals if re.search(r"\b(?:S/o|D/o|W/o|C/O)\b|पुत्र|पत्नी|पुत्री", v, re.I)) / n >= 0.4:
+            roles[ci] = "RELATIVE_NAME"
+        elif "PATIENT_NAME" not in roles and sum(1 for v in vals if _looks_like_person_cell(v)) / n >= 0.6:
+            roles[ci] = "PATIENT_NAME"
     return roles
 
 
@@ -498,12 +710,18 @@ def _extract_age_int(val: str) -> int | None:
 
 def extract_text_evidence(text: str, ev: RecordEvidence, mdy_hint: bool = False) -> None:
     """Extract identifiers, names, relatives, age, gender, village, and dates from free text."""
+    if _HAS_OBFUSCATED_RE.search(text):
+        extra = _extract_printable_payloads(text)
+        if extra:
+            text = text + "\n" + extra
     protected = find_protected_spans(text)
     folded = fold_digits(text)
 
+    abha_spans: list[tuple[int, int]] = []
     for m in _ABHA_NUM_RE.finditer(folded):
         if not overlaps_protected(m.start(), m.end(), protected):
             ev.abhas.add(re.sub(r"\D", "", m.group(0)))
+            abha_spans.append((m.start(), m.end()))
     for m in _ABHA_ADDR_RE.finditer(text):
         ev.emails.add(m.group(0).lower())
     for m in _EMAIL_RE.finditer(text):
@@ -517,6 +735,8 @@ def extract_text_evidence(text: str, ev: RecordEvidence, mdy_hint: bool = False)
     for m in _AADHAAR_MASKED_RE.finditer(folded):
         ev.aadhaar_last4.add(re.sub(r"\D", "", m.group(0))[-4:])
     for m in _AADHAAR_RE.finditer(folded):
+        if any(m.start() < ae and m.end() > as_ for as_, ae in abha_spans):
+            continue
         if not overlaps_protected(m.start(), m.end(), protected):
             digits = re.sub(r"\D", "", m.group(0))
             if len(digits) == 12:
@@ -1279,27 +1499,52 @@ class TextScrubber:
                 return tok
             if not decoded or sum(ch.isprintable() or ch in "\r\n\t" for ch in decoded) / len(decoded) < 0.85:
                 return tok
-            cleaned = self.scrub_text(decoded, decode_b64=False)
+            cleaned = self.scrub_text(decoded, decode_b64=False, decode_hex=True)
+            if cleaned == decoded:
+                return tok
             return base64.b64encode(cleaned.encode("utf-8")).decode("ascii")
 
         return _B64_RE.sub(_repl, text)
 
-    def scrub_text(self, text: str, decode_b64: bool = True, is_clean_doc: bool = False) -> str:
+    def scrub_hex_in_text(self, text: str) -> str:
+        def _repl(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            try:
+                raw = bytes.fromhex(tok)
+                decoded = raw.decode("utf-8", errors="strict")
+            except ValueError:
+                return tok
+            if not decoded or not all(ch.isprintable() or ch in "\r\n\t" for ch in decoded):
+                return tok
+            cleaned = self.scrub_text(decoded, decode_b64=False, decode_hex=False)
+            if cleaned == decoded:
+                return tok
+            hx = cleaned.encode("utf-8").hex()
+            return hx.upper() if tok.isupper() else hx
+
+        return _HEX_RE.sub(_repl, text)
+
+    def scrub_text(self, text: str, decode_b64: bool = True, is_clean_doc: bool = False, decode_hex: bool = True) -> str:
         if not text:
             return text
         if decode_b64 and _B64_RE.search(text):
             text = self.scrub_base64_in_text(text)
+        if decode_hex and _HEX_RE.search(text):
+            text = self.scrub_hex_in_text(text)
 
         if is_clean_doc:
             return text
 
+        text = _decode_obfuscated_inline(text)
         protected = find_protected_spans(text)
         folded = fold_digits(text)
         reps: list[tuple[int, int, str]] = []
 
         # 1. Direct identifiers
+        abha_spans: list[tuple[int, int]] = []
         for m in _ABHA_NUM_RE.finditer(folded):
             reps.append((m.start(), m.end(), "[ABHA]"))
+            abha_spans.append((m.start(), m.end()))
         for m in _ABHA_ADDR_RE.finditer(text):
             reps.append((m.start(), m.end(), "[ABHA_ADDR]"))
         for m in _EMAIL_RE.finditer(text):
@@ -1311,6 +1556,8 @@ class TextScrubber:
         for m in _AADHAAR_MASKED_RE.finditer(folded):
             reps.append((m.start(), m.end(), "[AADHAAR_MASKED]"))
         for m in _AADHAAR_RE.finditer(folded):
+            if any(m.start() < ae and m.end() > as_ for as_, ae in abha_spans):
+                continue
             reps.append((m.start(), m.end(), "[AADHAAR]"))
         for m in _PHONE_RE.finditer(folded):
             reps.append((m.start(), m.end(), "[PHONE]"))
@@ -1323,7 +1570,11 @@ class TextScrubber:
         # 2. DOBs & Dates (DOB suppressed, clinical dates shifted per patient)
         dob_spans: list[tuple[int, int]] = []
         for m in _DOB_ANCHORED_RE.finditer(folded):
-            reps.append((m.start(1), m.end(1), "[DOB]" if self.suppress_dob else m.group(1)[:4]))
+            dob_rep = "[DOB]"
+            if not self.suppress_dob:
+                d_dob, _ = parse_date_hint(m.group(1), mdy_hint=self.mdy_hint)
+                dob_rep = str(d_dob.year) if d_dob else "[DOB]"
+            reps.append((m.start(1), m.end(1), dob_rep))
             dob_spans.append((m.start(1), m.end(1)))
 
         if self.date_shift_days != 0:
