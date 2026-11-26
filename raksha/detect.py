@@ -1,0 +1,1228 @@
+"""Multilingual (English, Devanagari, Hinglish) and multi-channel PII detection & extraction."""
+from __future__ import annotations
+
+import base64
+import binascii
+import datetime as dt
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .context import CLINICAL_AND_COMMON_WORDS, find_protected_spans, overlaps_protected
+from .ingest import IngestedFile
+from .ner_model import ClassicalNameClassifier
+from .scripts import (
+    canonicalize_name_tokens,
+    fold_digits,
+    has_devanagari,
+    name_phonetic_signature,
+    normalize_for_match,
+    phonetic_key,
+    transliterate_to_latin,
+)
+
+# --------------------------------------------------------------------------- compiled patterns
+# Keep patterns free of catastrophic backtracking and work on digit-folded strings of equal length
+
+_ABHA_NUM_RE = re.compile(r"(?<!\d)91[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}(?!\d)")
+_ABHA_ADDR_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@(?:abdm|ndhm|sbx)\b", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
+_INSURANCE_RE = re.compile(
+    r"\b(?:PMJAY[-/][A-Z]{2}[-/]\d{6,14}|POL[-/]\d{2,4}[-/]\d{6,12}|"
+    r"(?:TPA|CGHS|ESIC|INS)[-/][A-Z0-9-]{5,18})\b",
+    re.IGNORECASE,
+)
+_AADHAAR_MASKED_RE = re.compile(r"\b[X*]{4}[-\s]?[X*]{4}[-\s]?\d{4}\b", re.IGNORECASE)
+_AADHAAR_RE = re.compile(r"(?<!\d)\d{4}[-\s]?\d{4}[-\s]?\d{4}(?!\d)")
+
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+?91[\s.-]?|0)?[6-9]\d{4}[\s.-]?\d{5}(?!\d)"
+    r"|(?<!\d)(?:\+?91[\s.-]?|0)?[6-9]\d{2}[\s.-]?\d{3}[\s.-]?\d{4}(?!\d)"
+    r"|(?<!\d)[6-9]\d[X*]{4,6}\d{2,4}(?!\d)",
+    re.IGNORECASE,
+)
+
+# MRN / UHID / IPD / Reg formats (anchored + structured prefix-digit patterns)
+_MRN_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?:(?:SNJ|JJH|ASS|DHH|UHID|IPD|MRN|ADM|PAT|CR|REG)[-/]?(?:\d{2,4}[-/])*\d{3,10}"
+    r"|[A-Z]{2,5}[-/]\d{2,4}[-/]\d{4,10}"
+    r"|IP[-/]\d{2}[-/]\d{4,8})\b",
+    re.IGNORECASE,
+)
+_MRN_ANCHORED_RE = re.compile(
+    r"(?:UHID|MRN|IPD(?:\s*No\.?)?|Reg(?:\.?\s*No\.?)?|Patient\s*(?:ID|Ref)|"
+    r"पंजीकरण\s*सं\.?|आईपीडी\s*सं\.?)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9/-]{3,22})",
+    re.IGNORECASE,
+)
+
+# Dates & DOBs
+_DOB_ANCHORED_RE = re.compile(
+    r"(?:DOB|D\.O\.B\.?|Birth\s*Date|Date\s*of\s*Birth|Janm\s*Tithi|जन्म\s*तिथि)\s*[:\-]?\s*"
+    r"(\d{1,4}[-/.]\d{1,2}[-/.]\d{2,4})",
+    re.IGNORECASE,
+)
+_DATE_TOKEN_RE = re.compile(
+    r"\b(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)?)?\b"
+    r"|\b(\d{1,2})([-/.])(\d{1,2})\3(\d{2,4})\b"
+    r"|\b(\d{1,2})\s+(January|February|March|April|May|June|July|August|September|October|November|December|"
+    r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b(?:\s+(\d{4}))?",
+    re.IGNORECASE,
+)
+
+# Ages & Age/Sex
+_AGE_SEX_TEXT_RE = re.compile(
+    r"(?:Age(?:\s*/\s*Sex)?|आयु|Umar)\s*[:\-]?\s*(\d{1,3})\s*(?:Yrs?|Y|years?|वर्ष)?(?:\s*/\s*([MF]|महिला|पुरुष|Male|Female))?"
+    r"|\b(\d{1,3})\s*(?:Yrs?|Y)\s*/\s*([MF])\b",
+    re.IGNORECASE,
+)
+
+# Address elements (Latin & Devanagari)
+_HOUSE_RE = re.compile(
+    r"(?:\b(?:H\.?\s*No\.?|House(?:\s*No\.?)?|Makan(?:\s*No\.?)?)|मकान\s*नं\.?|घर\s*नं\.?)\s*[:#\-]?\s*\d+[A-Za-z0-9/-]*",
+    re.IGNORECASE,
+)
+_MOHALLA_LATIN_RE = re.compile(
+    r"\b(?:Mohalla|Colony|Nagar|Basti|Tola)\s+[A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+){0,3}"
+    r"|\bMohalla\s+[A-Za-z]+(?:\s+[A-Za-z]+){0,3}",
+    re.IGNORECASE,
+)
+_MOHALLA_DEVA_RE = re.compile(
+    r"मोहल्ला\s+[\u0900-\u097f]+(?:\s+[\u0900-\u097f]+){0,3}",
+)
+_ADDR_WARD_RE = re.compile(r"\bWard\s+\d+\b", re.IGNORECASE)
+_LANDMARK_LATIN_RE = re.compile(
+    r"\b(?:near|opp\.?|opposite|behind|beside)\s+[A-Z][a-zA-Z0-9.'-]*(?:\s+[A-Z][a-zA-Z0-9.'-]*){0,4}",
+    re.IGNORECASE,
+)
+_LANDMARK_DEVA_RE = re.compile(
+    r"[\u0900-\u097f]+(?:\s+[\u0900-\u097f]+){0,3}\s+के\s+(?:पास|पीछे|सामने|नज़दीक)",
+)
+_VILLAGE_LATIN_RE = re.compile(
+    r"\b(?:Vill\.?|Village|Gram)\s*[:\-]?\s*([A-Z][a-zA-Z]+(?:\s+(?:Kalan|Khurd|Buzurg|[A-Z][a-zA-Z]+)){0,2})",
+    re.IGNORECASE,
+)
+_VILLAGE_DEVA_RE = re.compile(
+    r"(?:ग्राम|गाँव|गांव)\s*[:\-]?\s*([\u0900-\u097f]+(?:\s+[\u0900-\u097f]+){0,2})",
+)
+_TEHSIL_LATIN_RE = re.compile(
+    r"\b(?:Tehsil|Taluka|Block)\s*[:\-]?\s*[A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+){0,2}",
+    re.IGNORECASE,
+)
+_TEHSIL_DEVA_RE = re.compile(
+    r"तहसील\s*[:\-]?\s*[\u0900-\u097f]+(?:\s+[\u0900-\u097f]+){0,2}",
+)
+_PIN_RE = re.compile(r"(?<!\d)[1-8]\d{5}(?!\d)")
+
+# Name & Relative context anchors (use horizontal whitespace [ \t]+ so names never span across lines)
+_LATIN_NAME_SEQ = r"[A-Z][A-Za-z.'-]*(?:[ \t]+[A-Z][A-Za-z.'-]*){0,3}"
+_DEVA_NAME_SEQ = r"[\u0900-\u097f]+(?:[ \t]+[\u0900-\u097f]+){0,3}"
+
+_PATIENT_LABEL_LATIN_RE = re.compile(
+    rf"(?:Patient(?:'s)?\s*Name|Pt\.?\s*Name|Full\s*Name|(?<![A-Za-z])Name|Report\s+of|"
+    rf"OPD\s+note\s+for|Note\s+for|Referral|called\s+by|witnessed\s+by|raised\s+by)\s*[:\-]?\s*"
+    rf"({_LATIN_NAME_SEQ})",
+    re.IGNORECASE,
+)
+_PATIENT_LABEL_DEVA_RE = re.compile(
+    rf"(?:मरीज़\s*का\s*नाम|रोगी\s*का\s*नाम|(?<!का\s)नाम)\s*[:\-]?\s*({_DEVA_NAME_SEQ})",
+)
+_RELATIVE_LABEL_LATIN_RE = re.compile(
+    rf"(?:\b(?:S/o|D/o|W/o|C/O|S\.o\.|D\.o\.|W\.o\.|Attendant(?:\s*Name)?|Guardian(?:\s*Name)?|"
+    rf"Father(?:'s)?\s*Name|Mother(?:'s)?\s*Name|Husband(?:'s)?\s*Name|Relative(?:\s*Name)?)\s*[:\-]?\s*)"
+    rf"({_LATIN_NAME_SEQ})",
+    re.IGNORECASE,
+)
+_RELATIVE_LABEL_DEVA_RE = re.compile(
+    rf"(?:पिता\s*का\s*नाम|पति\s*का\s*नाम|माता\s*का\s*नाम|परिचर|अभिभावक|संरक्षक)\s*[:\-]?\s*({_DEVA_NAME_SEQ})"
+    rf"|(?:पुत्र|पुत्री|पत्नी|पति)\s+({_DEVA_NAME_SEQ})",
+)
+_FRAG_REL_RE = re.compile(
+    r"\b([A-Z][a-z]{2,20}(?:[ \t]+[A-Z][a-z]{2,20})?)[ \t]*,[ \t]*(S/o|D/o|W/o|C/o)[ \t]+([A-Z][a-z]{2,20}(?:[ \t]+[A-Z][a-z]{2,20})?)",
+    re.IGNORECASE,
+)
+_WHATSAPP_SENDER_RE = re.compile(
+    r"^\[\d{1,2}[/-]\d{1,2}[/-]\d{2,4}[^\]]*\][ \t]*([^:\n]{2,45}?):",
+    re.MULTILINE,
+)
+_HONORIFIC_LATIN_RE = re.compile(
+    r"\b([A-Z][a-zA-Z]{2,20}(?:[ \t]+[A-Z][a-zA-Z]{2,20})?)[ \t]+"
+    r"(ji|sahab|saheb|saab|bhai|bhaiya|bhayya|didi|behenji|bahanji|amma|ammi|babu|babuji|chacha|chachi|mataji)\b",
+    re.IGNORECASE,
+)
+_HONORIFIC_DEVA_RE = re.compile(
+    r"([\u0900-\u097f]{2,20}(?:[ \t]+[\u0900-\u097f]{2,20})?)[ \t]+"
+    r"(जी|साहब|भाई|भैया|दीदी|बहनजी|अम्मा|बाबू)",
+)
+_HINGLISH_SUBJ_RE = re.compile(
+    r"(?:^|[.\n;\-][ \t]*)([A-Z][a-z]{2,20}(?:[ \t]+[A-Z][a-z]{2,20})?)[ \t]+(?:ka|ki|ke|ko|ne)[ \t]+"
+    r"(?:BP|sugar|bukhar|tabiyat|condition|pulse|temp|weight|report|sample|discharge|ward|bed|attendant)\b",
+)
+_DEVA_SUBJ_RE = re.compile(
+    r"(?:^|[।\n])[ \t]*([\u0900-\u097f]{2,20}(?:[ \t]+[\u0900-\u097f]{2,20})?)[ \t]+(?:को|की|का)[ \t]+"
+    r"(?:\d+[ \t]*(?:दिन|हफ़्ते|सप्ताह|महीने)|बुखार|पेट|चक्कर|खांसी|बीपी|BP|रिपोर्ट|हालत|तबीयत)",
+)
+_POSSESSIVE_ATTENDANT_RE = re.compile(
+    r"\bfrom\s+([A-Z][a-z]{2,20})'s\s+(?:attendant|relative|family)\b",
+    re.IGNORECASE,
+)
+_AGE_SLASH_NAME_RE = re.compile(
+    r"\b([A-Z][a-z]{2,20}(?:\s+[A-Z][a-z]{2,20})?)\s+\d{1,3}\s*(?:Y|Yrs|yrs)\s*/\s*[MF]\b",
+)
+
+_B64_RE = re.compile(r"[A-Za-z0-9+/]{24,}={0,2}")
+_MONTH_MAP = {
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+    "august": 8, "aug": 8, "september": 9, "sep": 9, "october": 10, "oct": 10,
+    "november": 11, "nov": 11, "december": 12, "dec": 12,
+}
+
+
+def _clean_captured_name(raw: str) -> str:
+    """Trim trailing labels/punctuation from a regex-captured name."""
+    s = raw.strip(" \t\r\n,.;:-()")
+    # Stop if another label starts inside captured group
+    stop_rx = re.search(
+        r"\b(?:Age|Sex|DOB|UHID|IPD|MRN|Reg|Mob|Mobile|Phone|Address|Ward|Bed|Tehsil|Distt|District|"
+        r"PIN|S/o|D/o|W/o|C/O|referred|discharged|informed|for|with|and)\b|"
+        r"(?:आयु|पता|पंजीकरण|आईपीडी|मोबाइल|तहसील|जिला|ग्राम)",
+        s,
+        re.IGNORECASE,
+    )
+    if stop_rx and stop_rx.start() > 0:
+        s = s[:stop_rx.start()].strip(" \t\r\n,.;:-()")
+    parts = s.split()
+    while parts and normalize_for_match(parts[-1]).strip(".") in CLINICAL_AND_COMMON_WORDS:
+        parts.pop()
+    return " ".join(parts)
+
+
+def parse_date_hint(val: str, mdy_hint: bool = False) -> tuple[dt.date | None, str]:
+    """Parse date string, returning (date_obj, format_tag)."""
+    s = fold_digits(val.strip())
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})(?:T.*)?$", s)
+    if m:
+        try:
+            return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))), "iso"
+        except ValueError:
+            return None, ""
+    m = re.match(r"^(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})$", s)
+    if m:
+        a, sep, b, y = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4))
+        two_digit = len(m.group(4)) == 2
+        if two_digit:
+            y += 2000 if y <= 50 else 1900
+        if a > 12:
+            day, mon = a, b
+        elif b > 12:
+            mon, day = a, b
+        elif mdy_hint:
+            mon, day = a, b
+        else:
+            day, mon = a, b
+        try:
+            tag = f"{'mdy' if mdy_hint and a <= 12 and b <= 12 else 'dmy'}:{sep}:{'2' if two_digit else '4'}"
+            return dt.date(y, mon, day), tag
+        except ValueError:
+            return None, ""
+    m = re.match(r"^(\d{1,2})\s+([A-Za-z]+)(?:\s+(\d{4}))?$", s)
+    if m and m.group(2).lower() in _MONTH_MAP:
+        day = int(m.group(1))
+        mon = _MONTH_MAP[m.group(2).lower()]
+        yr = int(m.group(3)) if m.group(3) else 2026
+        try:
+            return dt.date(yr, mon, day), f"dmonth:{'4' if m.group(3) else '0'}"
+        except ValueError:
+            return None, ""
+    return None, ""
+
+
+def format_shifted_date(d: dt.date, orig: str, tag: str) -> str:
+    """Re-format shifted date preserving original format & ISO timestamp suffix."""
+    if tag == "iso":
+        iso = d.isoformat()
+        if "T" in orig:
+            return iso + orig[orig.index("T"):]
+        return iso
+    if tag.startswith(("dmy:", "mdy:")):
+        order, sep, yr_len = tag.split(":")
+        yr = f"{d.year % 100:02d}" if yr_len == "2" else f"{d.year:04d}"
+        if order == "mdy":
+            return f"{d.month:02d}{sep}{d.day:02d}{sep}{yr}"
+        return f"{d.day:02d}{sep}{d.month:02d}{sep}{yr}"
+    if tag.startswith("dmonth:"):
+        has_yr = tag.endswith(":4")
+        mon_name = d.strftime("%B")
+        return f"{d.day} {mon_name} {d.year}" if has_yr else f"{d.day} {mon_name}"
+    return d.isoformat()
+
+
+# --------------------------------------------------------------------------- Column & Key Classification
+def classify_field_name(name: str) -> str | None:
+    """Classify a CSV header or JSON key semantically (English + Hindi/Hinglish)."""
+    k = normalize_for_match(name)
+    k_clean = re.sub(r"[^a-z0-9]+", "_", k).strip("_")
+    if not k_clean:
+        return None
+
+    # Protected clinical / administrative fields (never treat values as patient PII)
+    if k_clean in {
+        "drug", "strength", "form", "category", "schedule", "test", "loinc", "unit",
+        "ref_range", "reference_range", "result", "value", "diagnosis", "procedure",
+        "package", "package_code", "amount", "amount_inr", "status", "department",
+        "doctor", "ref_doctor", "referred_by", "hospital", "ward", "wards", "vitals",
+        "rx", "complaints", "history", "system", "resource_type", "resourcetype",
+        "code", "display", "clinical_status", "clinicalstatus", "intent", "authored_on",
+        "lab", "report_type", "export", "type", "title", "week", "beds", "occupied",
+        "dengue_cases", "trip", "from", "to", "schema", "exported_at", "generated_at",
+        "generated", "visits", "results", "panels", "facility",
+    }:
+        return "CLINICAL"
+
+    if any(w in k_clean for w in ("aadhar", "aadhaar")):
+        return "AADHAAR"
+    if "abha" in k_clean and "addr" in k_clean:
+        return "ABHA_ADDRESS"
+    if "abha" in k_clean:
+        return "ABHA_NUMBER"
+    if k_clean in {"pan", "payer_pan", "pan_no"} or k_clean.endswith("_pan"):
+        return "PAN"
+    if any(w in k_clean for w in ("pmjay", "policy", "insurance")):
+        return "INSURANCE_ID"
+    if k_clean in {
+        "uhid", "mrn", "ipd", "ipd_no", "patient_id", "patientid", "patient_ref",
+        "reg_no", "regno", "reg_id", "regid", "beneficiary_id", "hospital_uhid", "by_uhid",
+    }:
+        return "MRN"
+    if any(w in k_clean for w in ("mobile", "phone", "callback", "contact", "tel", "cell")):
+        return "PHONE"
+    if "mail" in k_clean:
+        return "EMAIL"
+    if any(w in k_clean for w in ("dob", "birth", "janm")):
+        return "DOB"
+    if k_clean in {"age_sex", "age_gender"}:
+        return "AGE_SEX"
+    if k_clean in {"age", "umar", "years_old", "pt_age"} or k_clean.endswith("_age"):
+        return "AGE"
+    if k_clean in {"gender", "sex", "ling"}:
+        return "GENDER"
+    if k_clean in {"relation"}:
+        return "RELATION"
+    if k_clean in {
+        "patient_name", "patient_s_name", "pt_name", "naam", "full_name", "beneficiary_name",
+        "first_name", "firstname", "last_name", "lastname", "local", "by_name",
+    } or ("patient" in k_clean and "name" in k_clean) or ("beneficiary" in k_clean and "name" in k_clean):
+        return "PATIENT_NAME"
+    k_words = set(k_clean.split("_"))
+    if k_words & {"relative", "guardian", "father", "mother", "husband", "spouse", "pita", "pati"} or any(
+        w in k_clean for w in ("relative", "guardian", "father", "mother", "husband", "spouse")
+    ):
+        return "RELATIVE_NAME"
+    if k_clean in {"name"}:
+        return "NAME_GENERIC"
+    if any(w in k_clean for w in ("village", "gaon", "gram", "city")):
+        return "VILLAGE"
+    if any(w in k_clean for w in ("tehsil", "taluka")):
+        return "TEHSIL"
+    if any(w in k_clean for w in ("district", "jila", "distt")):
+        return "DISTRICT"
+    if k_clean in {"pin", "pin_code", "pincode", "zip", "postal_code", "postalcode"}:
+        return "PIN"
+    if any(w in k_clean for w in ("address", "street", "pata", "mohalla", "landmark")):
+        return "ADDRESS"
+    if any(w in k_clean for w in ("source_path", "exported_by", "file_path")):
+        return "METADATA_PATH"
+    if any(w in k_clean for w in ("date", "registered", "collected", "reported")):
+        return "DATE"
+    return None
+
+
+def infer_column_roles_from_values(header: list[str], body: list[list[str]]) -> list[str | None]:
+    """Combine semantic header classification with value-distribution voting for unseen headers."""
+    roles: list[str | None] = [classify_field_name(h) for h in header]
+    n_cols = len(header)
+    for ci in range(n_cols):
+        if roles[ci] is not None:
+            continue
+        vals = [row[ci].strip() for row in body[:50] if ci < len(row) and row[ci].strip()]
+        if not vals:
+            continue
+        n = len(vals)
+        if sum(1 for v in vals if _ABHA_NUM_RE.fullmatch(fold_digits(v))) / n >= 0.4:
+            roles[ci] = "ABHA_NUMBER"
+        elif sum(1 for v in vals if _AADHAAR_RE.fullmatch(fold_digits(v)) or _AADHAAR_MASKED_RE.fullmatch(v)) / n >= 0.4:
+            roles[ci] = "AADHAAR"
+        elif sum(1 for v in vals if _PHONE_RE.fullmatch(fold_digits(v))) / n >= 0.4:
+            roles[ci] = "PHONE"
+        elif sum(1 for v in vals if _PAN_RE.fullmatch(v.upper())) / n >= 0.4:
+            roles[ci] = "PAN"
+        elif sum(1 for v in vals if _EMAIL_RE.fullmatch(v)) / n >= 0.4:
+            roles[ci] = "EMAIL"
+        elif sum(1 for v in vals if _INSURANCE_RE.fullmatch(v)) / n >= 0.4:
+            roles[ci] = "INSURANCE_ID"
+        elif sum(1 for v in vals if _MRN_CODE_RE.fullmatch(v)) / n >= 0.4:
+            roles[ci] = "MRN"
+        elif sum(1 for v in vals if _PIN_RE.fullmatch(fold_digits(v))) / n >= 0.5:
+            roles[ci] = "PIN"
+        elif sum(1 for v in vals if parse_date_hint(v)[0] is not None) / n >= 0.5:
+            roles[ci] = "DATE"
+    return roles
+
+
+def detect_mdy_preference(values: list[str], header_hint: str = "") -> bool:
+    if "MM/DD" in header_hint.upper() or "MDY" in header_hint.upper():
+        return True
+    dmy_evidence = 0
+    mdy_evidence = 0
+    for v in values:
+        m = re.search(r"\b(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})\b", fold_digits(v))
+        if m:
+            a, b = int(m.group(1)), int(m.group(3))
+            if a > 12:
+                dmy_evidence += 1
+            elif b > 12:
+                mdy_evidence += 1
+    return mdy_evidence > dmy_evidence
+
+
+# --------------------------------------------------------------------------- Record Evidence & Dataset Lexicon
+@dataclass
+class RecordEvidence:
+    rel_path: str
+    loc: str
+    mrns: set[str] = field(default_factory=set)
+    aadhaars: set[str] = field(default_factory=set)
+    aadhaar_last4: set[str] = field(default_factory=set)
+    abhas: set[str] = field(default_factory=set)
+    phones: set[str] = field(default_factory=set)
+    emails: set[str] = field(default_factory=set)
+    pans: set[str] = field(default_factory=set)
+    insurance_ids: set[str] = field(default_factory=set)
+    patient_names: list[str] = field(default_factory=list)
+    relative_names: list[str] = field(default_factory=list)
+    dobs: set[dt.date] = field(default_factory=set)
+    ages: list[int] = field(default_factory=list)
+    genders: set[str] = field(default_factory=set)
+    villages: list[str] = field(default_factory=list)
+    districts: list[str] = field(default_factory=list)
+    clinical_tags: set[str] = field(default_factory=set)
+    raw_dates: list[dt.date] = field(default_factory=list)
+    mdy_hint: bool = False
+    is_clean_doc: bool = False
+
+
+@dataclass
+class DatasetLexicon:
+    """Run-scoped names & villages harvested strictly from the current input dataset."""
+    full_names_norm: set[str] = field(default_factory=set)
+    full_names_deva: set[str] = field(default_factory=set)
+    given_names_norm: set[str] = field(default_factory=set)
+    villages_norm: set[str] = field(default_factory=set)
+    villages_deva: set[str] = field(default_factory=set)
+    mrns: set[str] = field(default_factory=set)
+    phones: set[str] = field(default_factory=set)
+
+
+def normalize_phone_digits(raw: str) -> str | None:
+    d = re.sub(r"\D", "", fold_digits(raw))
+    if len(d) == 12 and d.startswith("91"):
+        d = d[2:]
+    elif len(d) == 11 and d.startswith("0"):
+        d = d[1:]
+    if len(d) == 10 and d[0] in "6789":
+        return d
+    return None
+
+
+def normalize_mrn(raw: str) -> str:
+    return re.sub(r"[\s/]+", "-", fold_digits(raw).strip()).upper()
+
+
+def _extract_gender_token(val: str) -> str | None:
+    low = normalize_for_match(val).strip()
+    if low in {"m", "male", "पुरुष"}:
+        return "M"
+    if low in {"f", "female", "महिला"}:
+        return "F"
+    return None
+
+
+def _extract_age_int(val: str) -> int | None:
+    s = fold_digits(val)
+    m = re.search(r"\b(\d{1,3})\b", s)
+    if m:
+        age = int(m.group(1))
+        if 0 <= age <= 120:
+            return age
+    return None
+
+
+def extract_text_evidence(text: str, ev: RecordEvidence, mdy_hint: bool = False) -> None:
+    """Extract identifiers, names, relatives, age, gender, village, and dates from free text."""
+    protected = find_protected_spans(text)
+    folded = fold_digits(text)
+
+    for m in _ABHA_NUM_RE.finditer(folded):
+        if not overlaps_protected(m.start(), m.end(), protected):
+            ev.abhas.add(re.sub(r"\D", "", m.group(0)))
+    for m in _ABHA_ADDR_RE.finditer(text):
+        ev.emails.add(m.group(0).lower())
+    for m in _EMAIL_RE.finditer(text):
+        ev.emails.add(m.group(0).lower())
+    for m in _PAN_RE.finditer(text):
+        if not overlaps_protected(m.start(), m.end(), protected):
+            ev.pans.add(m.group(0).upper())
+    for m in _INSURANCE_RE.finditer(text):
+        if not overlaps_protected(m.start(), m.end(), protected):
+            ev.insurance_ids.add(m.group(0).upper())
+    for m in _AADHAAR_MASKED_RE.finditer(folded):
+        ev.aadhaar_last4.add(re.sub(r"\D", "", m.group(0))[-4:])
+    for m in _AADHAAR_RE.finditer(folded):
+        if not overlaps_protected(m.start(), m.end(), protected):
+            digits = re.sub(r"\D", "", m.group(0))
+            if len(digits) == 12:
+                ev.aadhaars.add(digits)
+    for m in _PHONE_RE.finditer(folded):
+        if not overlaps_protected(m.start(), m.end(), protected):
+            ph = normalize_phone_digits(m.group(0))
+            if ph:
+                ev.phones.add(ph)
+    for m in _MRN_CODE_RE.finditer(folded):
+        if not overlaps_protected(m.start(), m.end(), protected):
+            ev.mrns.add(normalize_mrn(m.group(0)))
+    for m in _MRN_ANCHORED_RE.finditer(folded):
+        if not overlaps_protected(m.start(), m.end(), protected):
+            tok = normalize_mrn(m.group(1))
+            if any(c.isdigit() for c in tok):
+                ev.mrns.add(tok)
+
+    for m in _DOB_ANCHORED_RE.finditer(folded):
+        d, _ = parse_date_hint(m.group(1), mdy_hint=mdy_hint)
+        if d:
+            ev.dobs.add(d)
+
+    for m in _AGE_SEX_TEXT_RE.finditer(folded):
+        age_s = m.group(1) or m.group(3)
+        sex_s = m.group(2) or m.group(4)
+        if age_s:
+            age = int(age_s)
+            if 0 <= age <= 120:
+                ev.ages.append(age)
+        if sex_s:
+            g = _extract_gender_token(sex_s)
+            if g:
+                ev.genders.add(g)
+
+    for m in _PATIENT_LABEL_LATIN_RE.finditer(text):
+        if not overlaps_protected(m.start(1), m.end(1), protected):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                ev.patient_names.append(nm)
+    for m in _PATIENT_LABEL_DEVA_RE.finditer(text):
+        if not overlaps_protected(m.start(1), m.end(1), protected):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                ev.patient_names.append(nm)
+    for m in _RELATIVE_LABEL_LATIN_RE.finditer(text):
+        if not overlaps_protected(m.start(1), m.end(1), protected):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                ev.relative_names.append(nm)
+    for m in _RELATIVE_LABEL_DEVA_RE.finditer(text):
+        grp = m.group(1) or m.group(2)
+        if grp and not overlaps_protected(m.start(), m.end(), protected):
+            nm = _clean_captured_name(grp)
+            if nm:
+                ev.relative_names.append(nm)
+    for m in _FRAG_REL_RE.finditer(text):
+        if not overlaps_protected(m.start(), m.end(), protected):
+            pname = _clean_captured_name(m.group(1))
+            rel_type = m.group(2).lower()
+            rname = _clean_captured_name(m.group(3))
+            if pname:
+                ev.patient_names.append(pname)
+            if rname:
+                ev.relative_names.append(rname)
+            if rel_type in ("w/o", "d/o"):
+                ev.genders.add("F")
+            elif rel_type == "s/o":
+                ev.genders.add("M")
+    wa_sender_spans: list[tuple[int, int]] = []
+    for m in _WHATSAPP_SENDER_RE.finditer(text):
+        sender = _clean_captured_name(m.group(1))
+        if sender:
+            ev.relative_names.append(sender)
+        wa_sender_spans.append((m.start(1), m.end(1)))
+    for m in _HONORIFIC_LATIN_RE.finditer(text):
+        if any(m.start() < we and m.end() > ws for ws, we in wa_sender_spans):
+            continue
+        if not overlaps_protected(m.start(1), m.end(1), protected):
+            nm = _clean_captured_name(m.group(1))
+            hon = m.group(2).lower()
+            if nm:
+                ev.patient_names.append(nm)
+                if hon in ("amma", "ammi", "didi", "behenji", "bahanji", "chachi", "mataji"):
+                    ev.genders.add("F")
+                elif hon in ("sahab", "saheb", "saab", "bhai", "bhaiya", "bhayya", "babu", "babuji", "chacha"):
+                    ev.genders.add("M")
+    for m in _HONORIFIC_DEVA_RE.finditer(text):
+        if not overlaps_protected(m.start(1), m.end(1), protected):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                ev.patient_names.append(nm)
+    for m in _HINGLISH_SUBJ_RE.finditer(text):
+        if not overlaps_protected(m.start(1), m.end(1), protected):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                ev.patient_names.append(nm)
+    for m in _DEVA_SUBJ_RE.finditer(text):
+        if not overlaps_protected(m.start(1), m.end(1), protected):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                ev.patient_names.append(nm)
+    for m in _AGE_SLASH_NAME_RE.finditer(text):
+        if not overlaps_protected(m.start(1), m.end(1), protected):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                ev.patient_names.append(nm)
+    for m in _VILLAGE_LATIN_RE.finditer(text):
+        ev.villages.append(_clean_captured_name(m.group(1)))
+    for m in _VILLAGE_DEVA_RE.finditer(text):
+        ev.villages.append(_clean_captured_name(m.group(1)))
+
+    # Relation gender hints anywhere in text
+    if re.search(r"\b(?:W/o|D/o)\b", text, re.I):
+        ev.genders.add("F")
+    elif re.search(r"\bS/o\b", text, re.I):
+        ev.genders.add("M")
+
+
+def _extract_clinical_tags_from_text(text: str, ev: RecordEvidence) -> None:
+    # ICD-10 codes (e.g. A01.0, E11.9, B55.0, A82.9)
+    for m in re.finditer(r"\b([A-TV-Z]\d{2}(?:\.\d{1,2})?)\b", text):
+        ev.clinical_tags.add(f"icd:{m.group(1)}")
+    # Known rare procedure/condition markers
+    for m in re.finditer(
+        r"\b(Whipple procedure|Deep brain stimulation|Visceral leishmaniasis|kala-azar|Rabies|"
+        r"Appendicectomy|Caesarean section|Cataract surgery|Haemodialysis|Inguinal hernia repair|"
+        r"Laparoscopic cholecystectomy)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        ev.clinical_tags.add(f"proc:{m.group(1).lower()}")
+
+
+def extract_record_evidences(ingested: IngestedFile) -> list[RecordEvidence]:
+    """Pass 1: extract RecordEvidence objects for every patient-bearing unit in an ingested file."""
+    out: list[RecordEvidence] = []
+    if ingested.kind == "quarantined":
+        return out
+
+    # Check if file path is under clean/ or has no patient info
+    is_clean_hint = ingested.rel_path.startswith("clean/") or ingested.rel_path.endswith("README_export.txt")
+
+    if ingested.kind in ("csv", "tsv") and ingested.rows:
+        header = ingested.rows[0]
+        body = ingested.rows[1:]
+        roles = infer_column_roles_from_values(header, body)
+        col_mdy = [detect_mdy_preference([r[ci] for r in body if ci < len(r)], header[ci]) for ci in range(len(header))]
+        for ri, row in enumerate(body):
+            ev = RecordEvidence(rel_path=ingested.rel_path, loc=f"row:{ri}", is_clean_doc=is_clean_hint)
+            fn_parts: list[str] = []
+            ln_parts: list[str] = []
+            for ci, cell in enumerate(row):
+                if ci >= len(roles):
+                    break
+                val = cell.strip()
+                if not val:
+                    continue
+                role = roles[ci]
+                hlow = normalize_for_match(header[ci])
+                if role == "CLINICAL":
+                    _extract_clinical_tags_from_text(val, ev)
+                    continue
+                if role == "MRN":
+                    ev.mrns.add(normalize_mrn(val))
+                elif role == "AADHAAR":
+                    fval = fold_digits(val)
+                    if _AADHAAR_MASKED_RE.fullmatch(fval):
+                        ev.aadhaar_last4.add(re.sub(r"\D", "", fval)[-4:])
+                    else:
+                        d = re.sub(r"\D", "", fval)
+                        if len(d) == 12:
+                            ev.aadhaars.add(d)
+                elif role == "ABHA_NUMBER":
+                    d = re.sub(r"\D", "", fold_digits(val))
+                    if len(d) == 14:
+                        ev.abhas.add(d)
+                elif role in ("EMAIL", "ABHA_ADDRESS"):
+                    ev.emails.add(val.lower())
+                elif role == "PHONE":
+                    ph = normalize_phone_digits(val)
+                    if ph:
+                        ev.phones.add(ph)
+                elif role == "PAN":
+                    ev.pans.add(val.upper())
+                elif role == "INSURANCE_ID":
+                    ev.insurance_ids.add(val.upper())
+                elif role == "DOB":
+                    d, _ = parse_date_hint(val, mdy_hint=col_mdy[ci])
+                    if d:
+                        ev.dobs.add(d)
+                elif role == "AGE":
+                    a = _extract_age_int(val)
+                    if a is not None:
+                        ev.ages.append(a)
+                elif role == "AGE_SEX":
+                    a = _extract_age_int(val)
+                    if a is not None:
+                        ev.ages.append(a)
+                    gm = re.search(r"/\s*([MF])\b", val, re.I)
+                    if gm:
+                        ev.genders.add(gm.group(1).upper())
+                elif role == "GENDER":
+                    g = _extract_gender_token(val)
+                    if g:
+                        ev.genders.add(g)
+                elif role == "PATIENT_NAME":
+                    if "first" in hlow:
+                        fn_parts.append(val)
+                    elif "last" in hlow:
+                        ln_parts.append(val)
+                    else:
+                        ev.patient_names.append(val)
+                elif role == "RELATIVE_NAME":
+                    # Strip leading S/o, D/o, W/o if present in combined guardian column
+                    cleaned_rel = re.sub(r"^(?:S/o|D/o|W/o|C/O)\s+", "", val, flags=re.I).strip()
+                    if cleaned_rel:
+                        ev.relative_names.append(cleaned_rel)
+                    if re.match(r"^(?:W/o|D/o)\b", val, re.I):
+                        ev.genders.add("F")
+                    elif re.match(r"^S/o\b", val, re.I):
+                        ev.genders.add("M")
+                elif role == "RELATION":
+                    if val.lower() in ("w/o", "d/o"):
+                        ev.genders.add("F")
+                    elif val.lower() == "s/o":
+                        ev.genders.add("M")
+                elif role == "VILLAGE":
+                    ev.villages.append(val)
+                elif role == "DISTRICT":
+                    ev.districts.append(val)
+                elif role == "DATE":
+                    d, _ = parse_date_hint(val, mdy_hint=col_mdy[ci])
+                    if d:
+                        ev.raw_dates.append(d)
+                else:
+                    extract_text_evidence(val, ev, mdy_hint=col_mdy[ci])
+                    _extract_clinical_tags_from_text(val, ev)
+            if fn_parts or ln_parts:
+                combined = " ".join(fn_parts + ln_parts).strip()
+                if combined:
+                    ev.patient_names.insert(0, combined)
+            # Check header for embedded MRN/name (e.g. ward_vitals_sheet)
+            out.append(ev)
+        return out
+
+    if ingested.kind == "fhir" and isinstance(ingested.data, dict):
+        ev = RecordEvidence(rel_path=ingested.rel_path, loc="doc")
+        for ent in ingested.data.get("entry") or []:
+            res = ent.get("resource") or {}
+            rt = res.get("resourceType")
+            if rt == "Patient":
+                for ident in res.get("identifier") or []:
+                    val = str(ident.get("value") or "").strip()
+                    sys_u = str(ident.get("system") or "").lower()
+                    if not val:
+                        continue
+                    if "abdm" in sys_u or _ABHA_NUM_RE.fullmatch(val):
+                        ev.abhas.add(re.sub(r"\D", "", val))
+                    else:
+                        ev.mrns.add(normalize_mrn(val))
+                for nm in res.get("name") or []:
+                    txt = nm.get("text") or " ".join((nm.get("given") or []) + ([nm.get("family")] if nm.get("family") else []))
+                    if txt:
+                        ev.patient_names.append(str(txt).strip())
+                for tc in res.get("telecom") or []:
+                    if tc.get("system") == "phone" and tc.get("value"):
+                        ph = normalize_phone_digits(str(tc["value"]))
+                        if ph:
+                            ev.phones.add(ph)
+                    elif tc.get("system") == "email" and tc.get("value"):
+                        ev.emails.add(str(tc["value"]).lower())
+                if res.get("gender"):
+                    g = _extract_gender_token(str(res["gender"]))
+                    if g:
+                        ev.genders.add(g)
+                if res.get("birthDate"):
+                    d, _ = parse_date_hint(str(res["birthDate"]))
+                    if d:
+                        ev.dobs.add(d)
+                for addr in res.get("address") or []:
+                    if addr.get("city"):
+                        ev.villages.append(str(addr["city"]))
+                    if addr.get("district"):
+                        ev.districts.append(str(addr["district"]))
+                for c in res.get("contact") or []:
+                    cname = (c.get("name") or {}).get("text")
+                    if cname:
+                        ev.relative_names.append(str(cname))
+                for ext in res.get("extension") or []:
+                    if "name" in str(ext.get("url") or "").lower() and ext.get("valueString"):
+                        ev.relative_names.append(str(ext["valueString"]))
+            elif rt == "Encounter":
+                for ident in res.get("identifier") or []:
+                    if ident.get("value"):
+                        ev.mrns.add(normalize_mrn(str(ident["value"])))
+                period = res.get("period") or {}
+                for pk in ("start", "end"):
+                    if period.get(pk):
+                        d, _ = parse_date_hint(str(period[pk]))
+                        if d:
+                            ev.raw_dates.append(d)
+            elif rt == "Condition":
+                code = res.get("code") or {}
+                for c in code.get("coding") or []:
+                    if c.get("code"):
+                        ev.clinical_tags.add(f"icd:{c['code']}")
+            elif rt == "Procedure":
+                ptxt = (res.get("code") or {}).get("text")
+                if ptxt:
+                    ev.clinical_tags.add(f"proc:{ptxt.lower()}")
+        out.append(ev)
+        return out
+
+    if ingested.kind == "json" and ingested.data is not None:
+        data = ingested.data
+        has_top_patient = isinstance(data, dict) and isinstance(data.get("patient"), dict)
+        rec_lists = [
+            (k, v) for k, v in (data.items() if isinstance(data, dict) else [])
+            if k not in ("panels", "wards") and isinstance(v, list) and v and all(isinstance(x, dict) for x in v)
+        ]
+        is_doc = not isinstance(data, dict) or has_top_patient or not rec_lists
+        if is_doc:
+            ev = RecordEvidence(rel_path=ingested.rel_path, loc="doc", is_clean_doc=is_clean_hint)
+            _extract_json_obj_evidence(data, ev)
+            out.append(ev)
+        else:
+            for k, v in rec_lists:
+                ptr_key = k.replace("~", "~0").replace("/", "~1")
+                for idx, item in enumerate(v):
+                    ev = RecordEvidence(rel_path=ingested.rel_path, loc=f"/{ptr_key}/{idx}", is_clean_doc=is_clean_hint)
+                    _extract_json_obj_evidence(item, ev)
+                    out.append(ev)
+        return out
+
+    # text
+    if ingested.text is not None:
+        ev = RecordEvidence(rel_path=ingested.rel_path, loc="doc", is_clean_doc=is_clean_hint)
+        mdy_hint = detect_mdy_preference(ingested.text.splitlines()) or ("arogya" in ingested.rel_path.lower())
+        ev.mdy_hint = mdy_hint
+        if not is_clean_hint:
+            extract_text_evidence(ingested.text, ev, mdy_hint=mdy_hint)
+            _extract_clinical_tags_from_text(ingested.text, ev)
+            # Extract filename MRN/phone if present
+            fname_ph = re.search(r"(?<!\d)([6-9]\d{9})(?!\d)", Path(ingested.rel_path).stem)
+            if fname_ph:
+                ev.phones.add(fname_ph.group(1))
+            for m in _MRN_CODE_RE.finditer(Path(ingested.rel_path).stem.replace("_", " ")):
+                ev.mrns.add(normalize_mrn(m.group(0)))
+        out.append(ev)
+    return out
+
+
+def _extract_json_obj_evidence(obj: Any, ev: RecordEvidence, parent_key: str = "") -> None:
+    if isinstance(obj, dict):
+        # Special handling for {"first": ..., "last": ..., "local": ...}
+        if "first" in obj or "last" in obj:
+            full = " ".join(str(obj[k]) for k in ("first", "last") if obj.get(k)).strip()
+            if full:
+                ev.patient_names.append(full)
+            if obj.get("local"):
+                ev.patient_names.append(str(obj["local"]).strip())
+            return
+        # Special handling for FHIR-like or guardian dict {"relation": ..., "name": ...}
+        if "relation" in obj and "name" in obj and isinstance(obj["name"], str):
+            ev.relative_names.append(obj["name"].strip())
+            rel = str(obj["relation"]).lower()
+            if rel in ("w/o", "d/o"):
+                ev.genders.add("F")
+            elif rel == "s/o":
+                ev.genders.add("M")
+            return
+
+        for k, v in obj.items():
+            role = classify_field_name(k)
+            if role == "CLINICAL":
+                if isinstance(v, (str, list, dict)):
+                    _extract_clinical_tags_from_text(str(v), ev)
+                continue
+            if isinstance(v, (dict, list)):
+                _extract_json_obj_evidence(v, ev, parent_key=k)
+            elif v is not None:
+                sval = str(v).strip()
+                if not sval:
+                    continue
+                if role == "MRN":
+                    ev.mrns.add(normalize_mrn(sval))
+                elif role == "AADHAAR":
+                    d = re.sub(r"\D", "", fold_digits(sval))
+                    if len(d) == 12:
+                        ev.aadhaars.add(d)
+                elif role == "ABHA_NUMBER":
+                    d = re.sub(r"\D", "", fold_digits(sval))
+                    if len(d) == 14:
+                        ev.abhas.add(d)
+                elif role == "PHONE":
+                    ph = normalize_phone_digits(sval)
+                    if ph:
+                        ev.phones.add(ph)
+                elif role in ("EMAIL", "ABHA_ADDRESS"):
+                    ev.emails.add(sval.lower())
+                elif role == "DOB":
+                    d, _ = parse_date_hint(sval)
+                    if d:
+                        ev.dobs.add(d)
+                elif role == "AGE":
+                    a = _extract_age_int(sval)
+                    if a is not None:
+                        ev.ages.append(a)
+                elif role == "AGE_SEX":
+                    a = _extract_age_int(sval)
+                    if a is not None:
+                        ev.ages.append(a)
+                    gm = re.search(r"/\s*([MF])\b", sval, re.I)
+                    if gm:
+                        ev.genders.add(gm.group(1).upper())
+                elif role == "GENDER":
+                    g = _extract_gender_token(sval)
+                    if g:
+                        ev.genders.add(g)
+                elif role == "PATIENT_NAME" or (role == "NAME_GENERIC" and parent_key.lower() in ("patient", "raised_by", "patients")):
+                    ev.patient_names.append(sval)
+                elif role == "RELATIVE_NAME":
+                    ev.relative_names.append(sval)
+                elif role == "VILLAGE":
+                    ev.villages.append(sval)
+                elif role == "DISTRICT":
+                    ev.districts.append(sval)
+                elif role == "DATE":
+                    d, _ = parse_date_hint(sval)
+                    if d:
+                        ev.raw_dates.append(d)
+                else:
+                    extract_text_evidence(sval, ev)
+                    _extract_clinical_tags_from_text(sval, ev)
+    elif isinstance(obj, list):
+        for item in obj:
+            _extract_json_obj_evidence(item, ev, parent_key=parent_key)
+
+
+def build_dataset_lexicon(evidences: list[RecordEvidence]) -> DatasetLexicon:
+    """Harvest dataset-internal names & villages (never hardcoded to dev) for Pass-2 scrubbing."""
+    lex = DatasetLexicon()
+    for ev in evidences:
+        if ev.is_clean_doc:
+            continue
+        for nm in ev.patient_names + ev.relative_names:
+            toks = canonicalize_name_tokens(nm, drop_honorifics=True)
+            if len(toks) >= 2:
+                lex.full_names_norm.add(" ".join(toks))
+                for t in toks[:1]:
+                    if len(t) >= 4 and t not in CLINICAL_AND_COMMON_WORDS:
+                        lex.given_names_norm.add(t)
+            elif len(toks) == 1 and len(toks[0]) >= 4 and toks[0] not in CLINICAL_AND_COMMON_WORDS:
+                lex.given_names_norm.add(toks[0])
+            if has_devanagari(nm):
+                cleaned = " ".join(nm.split())
+                if len(cleaned.split()) >= 2:
+                    lex.full_names_deva.add(cleaned)
+        for v in ev.villages:
+            v_lat = normalize_for_match(transliterate_to_latin(v))
+            if len(v_lat) >= 4 and v_lat not in CLINICAL_AND_COMMON_WORDS:
+                lex.villages_norm.add(v_lat)
+            if has_devanagari(v) and len(v.strip()) >= 3:
+                lex.villages_deva.add(v.strip())
+        lex.mrns.update(ev.mrns)
+        lex.phones.update(ev.phones)
+    return lex
+
+
+# --------------------------------------------------------------------------- Pass 2 Text Scrubber
+class TextScrubber:
+    """Context-aware multilingual scrubber combining protected spans, rules, lexicon, ML NER, and base64."""
+
+    def __init__(
+        self,
+        lexicon: DatasetLexicon,
+        ner: ClassicalNameClassifier,
+        patient_pseudonym: str | None = None,
+        date_shift_days: int = 0,
+        mdy_hint: bool = False,
+        suppress_dob: bool = True,
+        suppress_pin: bool = True,
+        age_band_fn=None,
+        keep_district: bool = True,
+    ) -> None:
+        self.lex = lexicon
+        self.ner = ner
+        self.patient_pseudonym = patient_pseudonym
+        self.date_shift_days = date_shift_days
+        self.mdy_hint = mdy_hint
+        self.suppress_dob = suppress_dob
+        self.suppress_pin = suppress_pin
+        self.age_band_fn = age_band_fn
+        self.keep_district = keep_district
+        self.identifiers_detected = 0
+
+    def _patient_placeholder(self) -> str:
+        return self.patient_pseudonym if self.patient_pseudonym else "[PATIENT]"
+
+    def _apply_replacements(self, text: str, reps: list[tuple[int, int, str]], protected: list[tuple[int, int, str]]) -> str:
+        """Apply non-overlapping span replacements sorted by start, longest-first."""
+        valid = [
+            (s, e, rep)
+            for s, e, rep in reps
+            if 0 <= s < e <= len(text) and not overlaps_protected(s, e, protected)
+        ]
+        if not valid:
+            return text
+        valid.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+        chosen: list[tuple[int, int, str]] = []
+        last_end = -1
+        for s, e, rep in valid:
+            if s >= last_end:
+                chosen.append((s, e, rep))
+                last_end = e
+        out: list[str] = []
+        cur = 0
+        for s, e, rep in chosen:
+            out.append(text[cur:s])
+            out.append(rep)
+            cur = e
+            self.identifiers_detected += 1
+        out.append(text[cur:])
+        return "".join(out)
+
+    def scrub_base64_in_text(self, text: str) -> str:
+        def _repl(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            try:
+                raw = base64.b64decode(tok + "=" * (-len(tok) % 4), validate=False)
+                decoded = raw.decode("utf-8", errors="strict")
+            except (binascii.Error, UnicodeDecodeError, ValueError):
+                return tok
+            if not decoded or sum(ch.isprintable() or ch in "\r\n\t" for ch in decoded) / len(decoded) < 0.85:
+                return tok
+            cleaned = self.scrub_text(decoded, decode_b64=False)
+            return base64.b64encode(cleaned.encode("utf-8")).decode("ascii")
+
+        return _B64_RE.sub(_repl, text)
+
+    def scrub_text(self, text: str, decode_b64: bool = True, is_clean_doc: bool = False) -> str:
+        if not text:
+            return text
+        if decode_b64 and _B64_RE.search(text):
+            text = self.scrub_base64_in_text(text)
+
+        if is_clean_doc:
+            return text
+
+        protected = find_protected_spans(text)
+        folded = fold_digits(text)
+        reps: list[tuple[int, int, str]] = []
+
+        # 1. Direct identifiers
+        for m in _ABHA_NUM_RE.finditer(folded):
+            reps.append((m.start(), m.end(), "[ABHA]"))
+        for m in _ABHA_ADDR_RE.finditer(text):
+            reps.append((m.start(), m.end(), "[ABHA_ADDR]"))
+        for m in _EMAIL_RE.finditer(text):
+            reps.append((m.start(), m.end(), "[EMAIL]"))
+        for m in _PAN_RE.finditer(text):
+            reps.append((m.start(), m.end(), "[PAN]"))
+        for m in _INSURANCE_RE.finditer(text):
+            reps.append((m.start(), m.end(), "[INSURANCE_ID]"))
+        for m in _AADHAAR_MASKED_RE.finditer(folded):
+            reps.append((m.start(), m.end(), "[AADHAAR_MASKED]"))
+        for m in _AADHAAR_RE.finditer(folded):
+            reps.append((m.start(), m.end(), "[AADHAAR]"))
+        for m in _PHONE_RE.finditer(folded):
+            reps.append((m.start(), m.end(), "[PHONE]"))
+        for m in _MRN_CODE_RE.finditer(folded):
+            reps.append((m.start(), m.end(), self._patient_placeholder()))
+        for m in _MRN_ANCHORED_RE.finditer(folded):
+            if any(c.isdigit() for c in m.group(1)):
+                reps.append((m.start(1), m.end(1), self._patient_placeholder()))
+
+        # 2. DOBs & Dates (DOB suppressed, clinical dates shifted per patient)
+        dob_spans: list[tuple[int, int]] = []
+        for m in _DOB_ANCHORED_RE.finditer(folded):
+            reps.append((m.start(1), m.end(1), "[DOB]" if self.suppress_dob else m.group(1)[:4]))
+            dob_spans.append((m.start(1), m.end(1)))
+
+        if self.date_shift_days != 0:
+            for m in _DATE_TOKEN_RE.finditer(folded):
+                # Do not shift DOBs or protected clinical ranges
+                if any(m.start() < de and m.end() > ds for ds, de in dob_spans):
+                    continue
+                if overlaps_protected(m.start(), m.end(), protected):
+                    continue
+                raw_d = m.group(0)
+                d, tag = parse_date_hint(raw_d, mdy_hint=self.mdy_hint)
+                if d and 1990 <= d.year <= 2035:
+                    shifted = d + dt.timedelta(days=self.date_shift_days)
+                    reps.append((m.start(), m.end(), format_shifted_date(shifted, raw_d, tag)))
+
+        # 3. Age generalization in text (e.g. "Age/Sex: 52 Yrs/F", "आयु: 20 वर्ष", "48 Y / F")
+        if self.age_band_fn is not None:
+            for m in _AGE_SEX_TEXT_RE.finditer(folded):
+                grp_idx = 1 if m.group(1) else 3
+                age_val = int(m.group(grp_idx))
+                if 0 <= age_val <= 120:
+                    reps.append((m.start(grp_idx), m.end(grp_idx), self.age_band_fn(age_val)))
+
+        # 4. Addresses & locations
+        for m in _HOUSE_RE.finditer(folded):
+            reps.append((m.start(), m.end(), "[HOUSE]"))
+        for m in _MOHALLA_LATIN_RE.finditer(text):
+            reps.append((m.start(), m.end(), "[LOCALITY]"))
+        for m in _MOHALLA_DEVA_RE.finditer(text):
+            reps.append((m.start(), m.end(), "[LOCALITY]"))
+        for m in _ADDR_WARD_RE.finditer(text):
+            if not overlaps_protected(m.start(), m.end(), protected):
+                reps.append((m.start(), m.end(), "[LOCALITY]"))
+        for m in _LANDMARK_LATIN_RE.finditer(text):
+            reps.append((m.start(), m.end(), "[LANDMARK]"))
+        for m in _LANDMARK_DEVA_RE.finditer(text):
+            reps.append((m.start(), m.end(), "[LANDMARK]"))
+        for m in _VILLAGE_LATIN_RE.finditer(text):
+            reps.append((m.start(1), m.end(1), "[VILLAGE]"))
+        for m in _VILLAGE_DEVA_RE.finditer(text):
+            reps.append((m.start(1), m.end(1), "[VILLAGE]"))
+        for m in _TEHSIL_LATIN_RE.finditer(text):
+            reps.append((m.start(), m.end(), "[TEHSIL]"))
+        for m in _TEHSIL_DEVA_RE.finditer(text):
+            reps.append((m.start(), m.end(), "[TEHSIL]"))
+        if self.suppress_pin:
+            for m in _PIN_RE.finditer(folded):
+                if not overlaps_protected(m.start(), m.end(), protected):
+                    reps.append((m.start(), m.end(), "[PIN]"))
+        if not self.keep_district:
+            for m in re.finditer(
+                r"(?:\bDistt?\.?\s*[:\-]?\s*|\bDistrict\s*[:\-]?\s*|जिला\s*[:\-]?\s*)"
+                r"([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)?|[\u0900-\u097f]+)",
+                text,
+                re.IGNORECASE,
+            ):
+                reps.append((m.start(1), m.end(1), "[REGION]"))
+
+        # 5. Anchored patient & relative names
+        for m in _PATIENT_LABEL_LATIN_RE.finditer(text):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                end = m.start(1) + len(nm)
+                reps.append((m.start(1), end, self._patient_placeholder()))
+        for m in _PATIENT_LABEL_DEVA_RE.finditer(text):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                end = m.start(1) + len(nm)
+                reps.append((m.start(1), end, self._patient_placeholder()))
+        for m in _RELATIVE_LABEL_LATIN_RE.finditer(text):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                end = m.start(1) + len(nm)
+                reps.append((m.start(1), end, "[RELATIVE]"))
+        for m in _RELATIVE_LABEL_DEVA_RE.finditer(text):
+            grp = 1 if m.group(1) else 2
+            nm = _clean_captured_name(m.group(grp))
+            if nm:
+                end = m.start(grp) + len(nm)
+                reps.append((m.start(grp), end, "[RELATIVE]"))
+        for m in _FRAG_REL_RE.finditer(text):
+            reps.append((m.start(1), m.end(1), self._patient_placeholder()))
+            reps.append((m.start(3), m.end(3), "[RELATIVE]"))
+        for m in _WHATSAPP_SENDER_RE.finditer(text):
+            reps.append((m.start(1), m.end(1), "[RELATIVE]"))
+        for m in _HONORIFIC_LATIN_RE.finditer(text):
+            nm = _clean_captured_name(m.group(1))
+            if nm and not all(normalize_for_match(w) in CLINICAL_AND_COMMON_WORDS for w in nm.split()):
+                reps.append((m.start(1), m.end(2), self._patient_placeholder()))
+        for m in _HONORIFIC_DEVA_RE.finditer(text):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                reps.append((m.start(1), m.end(2), self._patient_placeholder()))
+        for m in _HINGLISH_SUBJ_RE.finditer(text):
+            nm = _clean_captured_name(m.group(1))
+            if nm and normalize_for_match(nm) not in CLINICAL_AND_COMMON_WORDS:
+                reps.append((m.start(1), m.end(1), self._patient_placeholder()))
+        for m in _DEVA_SUBJ_RE.finditer(text):
+            nm = _clean_captured_name(m.group(1))
+            if nm and nm not in CLINICAL_AND_COMMON_WORDS:
+                reps.append((m.start(1), m.end(1), self._patient_placeholder()))
+        for m in _POSSESSIVE_ATTENDANT_RE.finditer(text):
+            reps.append((m.start(1), m.end(1), self._patient_placeholder()))
+        for m in _AGE_SLASH_NAME_RE.finditer(text):
+            nm = _clean_captured_name(m.group(1))
+            if nm:
+                reps.append((m.start(1), m.end(1), self._patient_placeholder()))
+
+        # 6. Dynamic dataset lexicon sweep (catches cross-script & unanchored known names/villages)
+        self._sweep_lexicon(text, reps, protected)
+
+        # 7. Classical ML name classifier sweep (catches unseen names & planted canaries)
+        for s, e, _script in self.ner.predict_name_spans(text, protected):
+            reps.append((s, e, "[NAME]"))
+
+        return self._apply_replacements(text, reps, protected)
+
+    def _sweep_lexicon(
+        self,
+        text: str,
+        reps: list[tuple[int, int, str]],
+        protected: list[tuple[int, int, str]],
+    ) -> None:
+        # Match multi-word Latin capitalized spans and Devanagari multi-word spans against lexicon
+        for m in re.finditer(r"\b[A-Z][a-zA-Z.'-]*(?:\s+[A-Z][a-zA-Z.'-]*){1,2}\b", text):
+            if overlaps_protected(m.start(), m.end(), protected):
+                continue
+            cand_norm = " ".join(canonicalize_name_tokens(m.group(0), drop_honorifics=True))
+            if cand_norm in self.lex.full_names_norm:
+                reps.append((m.start(), m.end(), self._patient_placeholder()))
+            else:
+                vnorm = normalize_for_match(m.group(0))
+                if vnorm in self.lex.villages_norm:
+                    reps.append((m.start(), m.end(), "[VILLAGE]"))
+
+        # Single-word village or known patient first-name only when standalone capitalized & non-clinical
+        for m in re.finditer(r"\b[A-Z][a-z]{3,20}\b", text):
+            if overlaps_protected(m.start(), m.end(), protected):
+                continue
+            low = normalize_for_match(m.group(0))
+            if low in CLINICAL_AND_COMMON_WORDS:
+                continue
+            if low in self.lex.villages_norm:
+                reps.append((m.start(), m.end(), "[VILLAGE]"))
+            elif low in self.lex.given_names_norm:
+                reps.append((m.start(), m.end(), self._patient_placeholder()))
+
+        if has_devanagari(text):
+            for m in re.finditer(r"[\u0900-\u097f]+(?:\s+[\u0900-\u097f]+){0,2}", text):
+                if overlaps_protected(m.start(), m.end(), protected):
+                    continue
+                seg = m.group(0).strip()
+                if seg in self.lex.full_names_deva:
+                    reps.append((m.start(), m.end(), self._patient_placeholder()))
+                elif seg in self.lex.villages_deva:
+                    reps.append((m.start(), m.end(), "[VILLAGE]"))
+                else:
+                    # Cross-script check via transliteration
+                    lat_tokens = canonicalize_name_tokens(seg, drop_honorifics=True)
+                    if len(lat_tokens) >= 2 and " ".join(lat_tokens) in self.lex.full_names_norm:
+                        reps.append((m.start(), m.end(), self._patient_placeholder()))
+                    else:
+                        vlat = normalize_for_match(transliterate_to_latin(seg))
+                        if vlat in self.lex.villages_norm:
+                            reps.append((m.start(), m.end(), "[VILLAGE]"))

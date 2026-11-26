@@ -1,0 +1,12 @@
+# Raksha Privacy Firewall Policy Configuration
+age_band_years: 5
+rare_age_band_years: 20
+elderly_cap_age: 80
+date_shift_max_days: 180
+min_group_size: 5
+rare_clinical_threshold: 3
+default_keep_district: true
+max_json_depth: 128
+encrypt_quarantine: true
+suppress_dob: true
+suppress_pin: true

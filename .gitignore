@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+my_output*/
+out/
+*.log
+

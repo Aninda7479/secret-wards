@@ -1,0 +1,102 @@
+# Raksha Wardens — Secret Wards Privacy Firewall
+
+Offline, CPU-only, LLM-free privacy engineering pipeline for **Yugaantar DevForge Track 3 ("Secret Wards")**. It ingests messy, multi-hospital healthcare exports across **English, Devanagari Hindi, and Hinglish**, scrubs personal data from content and hidden channels, links fragmented patient identities across scripts and facilities without false merges, preserves clinical utility, and defends against re-identification attacks.
+
+---
+
+## 1. Setup & Quick Start
+
+### Dependencies & Rules Compliance
+- **Runtime:** Python 3.10+, CPU-only, strictly offline during `run`.
+- **No LLMs or heavy models:** Zero LLMs, zero generative models, zero transformers $>50\text{M}$ parameters.
+- **Libraries (`requirements.txt`):** `rapidfuzz`, `cryptography`, `PyYAML`, `regex`, `python-dateutil`.
+- **Declared Model:** `raksha/ner_weights.json` — a lightweight **4.0 KB, 149-feature Averaged Perceptron** classifier trained exclusively on synthetic pan-Indian phonotactic templates (`scripts/train_ner.py`), never on `dev/` data.
+
+```bash
+pip install -r requirements.txt
+RAKSHA_SECRET=practice python main.py --input ../Secret-Wards-ToolKit/dev/input --output out
+python ../Secret-Wards-ToolKit/validate_output.py --input ../Secret-Wards-ToolKit/dev/input --output out
+python ../Secret-Wards-ToolKit/check_dev.py --output out
+python ../Secret-Wards-ToolKit/check_submission.py --repo . --run
+```
+
+---
+
+## 2. System Architecture
+
+```text
+  input/ (read-only)
+     │
+     ▼
+  [1. Ingestion & Quarantine] ──(empty/PDF/JPEG/XML/corrupt/mislabeled/depth>128)──► quarantine/*.qenc (AES-256-GCM)
+     │ (UTF-8, UTF-8-BOM, UTF-16, validated cp1252)
+     ▼
+  [2. Pass-1 Evidence & Lexicon Harvester]
+     ├─ Schema-agnostic column/key classifier (name + value voting)
+     ├─ Protected clinical span guard (Dr., eponyms, C/O symptoms, doses, labs, wards)
+     └─ Run-scoped dynamic lexicon (Latin + Devanagari + transliterated forms)
+     │
+     ▼
+  [3. Cross-Script Record Linkage & HMAC Pseudonyms]
+     ├─ Hindi-aware Devanagari→Latin transliteration (nukta + schwa deletion) & phonetic keys
+     ├─ Bucketed strong-ID linking + multi-clue corroboration + hard demographic conflict guards
+     └─ Keyed HMAC-SHA256 pseudonyms (PSN-XXXXXX) + secret per-patient date shifts
+     │
+     ▼
+  [4. Risk-Adaptive Privacy Layer]
+     ├─ Equivalence-class sizing & rare-diagnosis/procedure prevalence check (threshold ≤ 3)
+     ├─ Adaptive age bands (5-yr normal, 20-yr / 80+ high-risk), DOB/PIN/address suppression
+     └─ Per-patient date shifting preserving exact intervals and length of stay
+     │
+     ▼
+  [5. Format-Preserving Writers & FHIR R4 Sanitizer]
+     └─ output/sanitized/ (UTF-8, renamed PII filenames) + output/report.json + output/records.jsonl
+```
+
+---
+
+## 3. How Each Component Works
+
+### Ingestion & Quarantine (`raksha/ingest.py`)
+- Reads files in deterministic sorted order without mutating `{input}`.
+- Validates BOMs (`utf-8-sig`, `utf-16`), strict `utf-8`, and non-corrupt `cp1252` (rejecting mid-stream BOMs, undefined cp1252 bytes, NUL bytes, and invalid high-byte runs).
+- Enforces magic-byte sniffing, mislabeled JSON-in-CSV detection, and iterative bracket-depth capping (`max_json_depth = 128`) to quarantine deeply nested or truncated JSON cleanly.
+
+### Multilingual Detection & Meaning Traps (`raksha/context.py`, `raksha/detect.py`, `raksha/ner_model.py`, `raksha/scripts.py`)
+- **Context Protection First:** Masks `Dr. <Name>` / `डॉ. <नाम>`, disease eponyms (`Addison's disease`, `Parkinson's disease`), clinical `C/O <symptom>` vs. relative `C/O <Name>`, `K/C/O` / `H/O`, doses (`650 mg`, `1-0-1`, `Dolo 650 BD x 5 days`), lab reference ranges (without protecting 5-5 phones or ABHA numbers), and hospital `Ward N (Department)`.
+- **Three Scripts & All Channels:** Normalizes NFKC, Cyrillic/Greek homoglyphs, zero-width characters, and Indic digits (`०-९`). Detects IDs, phones, addresses, Hinglish honorifics (`ji`, `sahab`, `didi`, `amma`, `bhaiya`), Devanagari labels (`मरीज़ का नाम`, `पिता/पति का नाम`, `ग्राम`), base64 attachments, CSV headers, JSON keys, metadata paths, and filenames.
+- **Unseen Generalization:** Combines semantic + value-voted column classification, run-scoped dynamic dataset lexicon harvesting, and the Averaged Perceptron sequence scorer for unanchored names and planted canaries.
+
+### Linkage & Pseudonymization (`raksha/linkage.py`)
+- Transliterates Devanagari to Latin with Hindi schwa-deletion and computes Indian phonetic skeletons (`मोहम्मद शाहिद` $\leftrightarrow$ `Mohd. Shahid`, `शिवगढ़` $\leftrightarrow$ `Shivgarh`).
+- Links records across strong IDs (conflict-guarded bucket partitioning) and unique multi-clue corroboration (`name + DOB/relative/village`), including fragmented notes (`Asha, W/o Kamal`), while refusing to merge homonyms with conflicting DOB, gender, age, relative, or village.
+- Issues deterministic, non-reversible `PSN-XXXXXX` pseudonyms via `HMAC-SHA256(RAKSHA_SECRET, cluster_key)` and injects them inside exported records and `records.jsonl`.
+
+### Privacy Layer & FHIR R4 Integrity (`raksha/privacy.py`, `raksha/fhir_clean.py`, `raksha/writers.py`)
+- Applies per-patient keyed date shifting (`[-180, +180]` days, non-zero) so visit intervals and hospital stay lengths remain exact while resisting global shift recovery (Attack A5).
+- Suppresses fine-grained geography (house, locality, landmark, village, tehsil, PIN) and DOB; widens age bands and generalizes `district` on high-risk / rare-condition / extreme-age profiles.
+- Sanitizes FHIR R4 Bundles (`meta.source`, `Patient`, `Encounter`, base64 `DocumentReference`) while keeping all internal `urn:uuid:` references resolvable and date/dateTime syntax valid.
+
+---
+
+## 4. Security Design
+- **Key Hygiene:** `RAKSHA_SECRET` is read solely from `os.environ` into memory, never logged, printed, or written to any file or temp directory.
+- **Encryption at Rest:** `QuarantineVault` encrypts quarantined raw files under `output/quarantine/*.qenc` using **AES-256-GCM** with a fresh ephemeral 256-bit key held only in RAM (`os.urandom(32)`).
+- **Zero Side-Channel Leaks:** Processing runs purely in memory without writing temporary PII to `TMPDIR` or `HOME`. Only aggregate integer counts print to `stdout`, and `report.json` identifies files exclusively by raw byte `SHA-256`.
+
+---
+
+## 5. Measured Results & Privacy–Utility Trade-Off
+Measured on the practice dataset (`dev/input`, 200 files, 48 patients):
+- **Personal data leaked (`check_dev.py`):** **0 / 3,230 (0.0%)** across Latin, Devanagari, Hinglish, and all hidden channels.
+- **Canaries leaked:** **0 / 4**; **Raw copies:** **0**; **Contract:** `CONTRACT OK`.
+- **Medical data preserved:** **4,763 / 4,855 (98.1%)** (100% of clinical probes kept; intentional district generalization accounts for the remaining 1.9%).
+- **Patient linking (`check_dev.py`):** Precision **1.00**, Recall **0.98**, F0.5 **1.00** (0 false merges).
+- **Unseen-format test (`tests/test_chaos.py`):** 0 leaks across renamed columns, new Indian names, Devanagari prescriptions, and base64 canaries, with byte-identical determinism and full unlinkability under secret rotation.
+
+---
+
+## 6. Known Limitations
+- Unstructured prose without capitalization, context labels, or dataset-internal occurrences can remain challenging for non-LLM classical ML models.
+- Completely free-text partial dates lacking year context in unlinked standalone notes cannot be safely shifted without risking calendar distortion.
+- Suppressing `district` on small-$k$ and rare-condition profiles reduces geographic granularity in exchange for strong resistance against linkage and known-fact attacks.
