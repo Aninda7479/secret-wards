@@ -8,7 +8,7 @@ from pathlib import Path
 from .context import CLINICAL_AND_COMMON_WORDS, overlaps_protected
 from .scripts import has_devanagari, normalize_for_match, transliterate_to_latin
 
-_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z.'-]*|[\u0900-\u097f]+(?:\.[\u0900-\u097f]+)*|\d+")
+_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9.'-]*|[\u0900-\u097f]+(?:\.[\u0900-\u097f]+)*|\d+")
 
 _COMMON_NON_PERSON_ENGLISH: frozenset[str] = CLINICAL_AND_COMMON_WORDS | frozenset({
     "the", "and", "or", "for", "with", "from", "by", "of", "in", "on", "at", "to", "as",
@@ -39,6 +39,8 @@ _COMMON_NON_PERSON_ENGLISH: frozenset[str] = CLINICAL_AND_COMMON_WORDS | frozens
     "inpatient", "charitable", "multispeciality", "diagnostics", "pathology", "medical",
     "surgical", "clinical", "research", "public", "health", "national", "indian", "govt",
     "government", "rural", "urban", "north", "south", "east", "west", "central",
+    "entity", "record", "records", "field", "fields", "label", "labels", "alias", "alt",
+    "header", "subject", "client", "clients", "covid", "covid19", "b12", "sars",
     # Devanagari common prose / stop words
     "का", "की", "के", "को", "में", "से", "ने", "पर", "और", "या", "है", "हैं", "था", "थी",
     "थे", "हो", "गया", "गई", "रहा", "रहे", "रही", "नहीं", "अब", "भी", "बाद", "पहले",
@@ -75,14 +77,16 @@ def is_eligible_name_token(tok: str) -> bool:
         return True
     if not clean[0].isalpha():
         return False
+    if any(ch.isdigit() for ch in clean):
+        return False
     # Must be capitalized or all-uppercase (not normal lowercase prose word)
     if not (clean[0].isupper()):
         return False
     low = normalize_for_match(clean).strip(".")
     if not low or low in _COMMON_NON_PERSON_ENGLISH:
         return False
-    # Reject medical/code abbreviations like BP, RBS, IV, OD, BD, TSH, WBC, MD, MS, UP, IPD
-    if clean.isupper() and len(clean) <= 4 and low not in {"ram", "om", "dev", "das", "lal", "pal", "rai", "sen", "roy", "ali", "beg", "nur", "asha", "rita", "sita", "gita", "rina", "mina", "tina", "bano", "devi", "rani", "kaur"}:
+    # Reject medical/code abbreviations like BP, RBS, IV, OD, BD, TSH, WBC, MD, MS, UP, IPD, ASHA
+    if clean.isupper() and len(clean) <= 4 and low not in {"ram", "om", "dev", "das", "lal", "pal", "rai", "sen", "roy", "ali", "beg", "nur", "rita", "sita", "gita", "rina", "mina", "tina", "bano", "devi", "rani", "kaur"}:
         return False
     return True
 
@@ -210,6 +214,23 @@ class ClassicalNameClassifier:
             and not self._is_non_person(tok, non_person_words)
             for tok, s, e in tokens
         ]
+        # Allow an alphanumeric canary token (e.g. CanaryZ99) only when directly preceded by a person label cue
+        for idx, (tok, s, e) in enumerate(tokens):
+            if eligible[idx] or idx == 0:
+                continue
+            clean = tok.strip(".,:;()[]{}\"'")
+            low = normalize_for_match(clean).strip(".")
+            if (
+                clean[:1].isupper()
+                and sum(c.isalpha() for c in clean) >= 3
+                and low not in _COMMON_NON_PERSON_ENGLISH
+                and not overlaps_protected(s, e, protected)
+                and not self._is_non_person(clean, non_person_words)
+                and normalize_for_match(tokens[idx - 1][0]).strip(".,:;") in _LEFT_PERSON_CUES
+                and "\n" not in text[tokens[idx - 1][2]:s]
+            ):
+                eligible[idx] = True
+
         scores = [
             self.score_token(tokens, i, text) if eligible[i] else -99.0
             for i in range(len(tokens))
@@ -222,14 +243,14 @@ class ClassicalNameClassifier:
             if not eligible[i]:
                 i += 1
                 continue
-            # Check for contiguous 2-3 token eligible span first (high precision for full names)
+            # Check for contiguous 2-3 token eligible span separated by single space/tab (never bridge double-space columns)
             if i + 1 < n and eligible[i + 1]:
                 between = text[tokens[i][2]:tokens[i + 1][1]]
-                if "\n" not in between and len(between.strip()) == 0 and len(between) <= 3:
+                if between in (" ", "\t"):
                     j = i + 1
                     while j + 1 < n and eligible[j + 1] and j - i < 2:
                         b2 = text[tokens[j][2]:tokens[j + 1][1]]
-                        if "\n" not in b2 and len(b2.strip()) == 0 and len(b2) <= 3:
+                        if b2 in (" ", "\t"):
                             j += 1
                         else:
                             break

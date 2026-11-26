@@ -91,7 +91,7 @@ _DOSE_FREQ_VITAL_RE = re.compile(
     r"|(?:\b[A-Z]\d{2}(?:\.\d{1,2})?\b)"
     r"|(?:\b\d{3,5}-\d\b)"
     r"|(?-i:\b[A-Z]{2}\d{3}[A-Z]\b)"
-    r"|(?:\bASHA\s+workers?\b)"
+    r"|(?-i:\bASHA(?:\s+(?:workers?|didi))?\b)"
 )
 
 # Non-person medical, clinical, administrative, and geography words

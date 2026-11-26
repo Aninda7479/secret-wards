@@ -31,7 +31,8 @@ from .scripts import (
 # --------------------------------------------------------------------------- compiled patterns
 # Keep patterns free of catastrophic backtracking and work on digit-folded strings of equal length
 
-_ABHA_NUM_RE = re.compile(r"(?<!\d)91[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}(?!\d)")
+_ABHA_NUM_RE = re.compile(r"(?<!\d)(?:\d{2}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4}|91\d{12})(?!\d)")
+_ABHA_ANCHORED_RE = re.compile(r"(?:ABHA|Health\s*ID)\s*(?:No\.?)?\s*[:#\-]?\s*(\d{2}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4})\b", re.IGNORECASE)
 _ABHA_ADDR_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@(?:abdm|ndhm|sbx)\b", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
@@ -132,7 +133,8 @@ _TEHSIL_DEVA_RE = re.compile(
 _PIN_RE = re.compile(r"(?<!\d)[1-8]\d{5}(?!\d)")
 
 # Name & Relative context anchors (use horizontal whitespace [ \t]+ so names never span across lines)
-_LATIN_NAME_SEQ = r"[A-Z][A-Za-z.'-]*(?:[ \t]+[A-Z][A-Za-z.'-]*){0,3}"
+_LATIN_WORD = r"(?!(?:C|S|D|W)/[Oo]\b)(?:[A-Z][A-Za-z]{2,}\d+[A-Za-z0-9.'-]*|[A-Z][A-Za-z.'-]*)"
+_LATIN_NAME_SEQ = rf"{_LATIN_WORD}(?:[ \t]+{_LATIN_WORD}){{0,3}}"
 _DEVA_NAME_SEQ = r"[\u0900-\u097f]+(?:[ \t]+[\u0900-\u097f]+){0,3}"
 
 _PATIENT_LABEL_LATIN_RE = re.compile(
@@ -197,14 +199,16 @@ _AGE_SLASH_NAME_RE = re.compile(
 )
 
 _B64_RE = re.compile(r"[A-Za-z0-9+/]{24,}={0,2}")
-_HEX_RE = re.compile(r"\b(?=[0-9a-fA-F]*[a-fA-F])(?:[0-9a-fA-F]{2}){10,}\b")
+_HEX_RE = re.compile(
+    r"\b(?:(?=[0-9a-fA-F]*[a-fA-F])(?:[0-9a-fA-F]{2}){10,}|(?:3[0-9]|2[0bd-f]){10,24})\b"
+)
 _UNICODE_ESC_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4})+")
 _HEX_ESC_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){4,}")
 _PCT_ESC_RE = re.compile(r"(?:%[0-9a-fA-F]{2})+")
 _HTML_ENTITY_RE = re.compile(r"&nbsp;|&#(\d+);|&#x([0-9a-fA-F]+);", re.IGNORECASE)
 _HAS_OBFUSCATED_RE = re.compile(
     r"\\u[0-9a-fA-F]{4}|(?:\\x[0-9a-fA-F]{2}){4,}|%[0-9a-fA-F]{2}|&nbsp;|&#x?[0-9a-fA-F]+;|"
-    r"[A-Za-z0-9+/]{24,}={0,2}|\b(?=[0-9a-fA-F]*[a-fA-F])(?:[0-9a-fA-F]{2}){10,}\b|\u200b|\xa0"
+    r"[A-Za-z0-9+/]{24,}={0,2}|\b(?:(?=[0-9a-fA-F]*[a-fA-F])(?:[0-9a-fA-F]{2}){10,}|(?:3[0-9]|2[0bd-f]){10,24})\b|\u200b|\xa0"
 )
 _SAFE_SINGLE_PCT = frozenset({"%20", "%2B", "%2C", "%2D", "%2E", "%2F", "%3A", "%40"})
 
@@ -603,7 +607,16 @@ def infer_column_roles_from_values(header: list[str], body: list[list[str]]) -> 
         if not vals:
             continue
         n = len(vals)
-        if sum(1 for v in vals if re.search(r"\b(?:S/o|D/o|W/o|C/O)\b|पुत्र|पत्नी|पुत्री", v, re.I)) / n >= 0.4:
+        def _is_rel_cell(v: str) -> bool:
+            if len(v) > 65:
+                return False
+            if re.match(r"^(?:S/o|D/o|W/o)\b", v, re.I) or re.search(r"पुत्र|पत्नी|पुत्री", v):
+                return True
+            if re.match(r"^C/O\b", v, re.I) and not any(k == "complaint" for _, _, k in find_protected_spans(v)):
+                return True
+            return False
+
+        if sum(1 for v in vals if _is_rel_cell(v)) / n >= 0.4:
             roles[ci] = "RELATIVE_NAME"
         elif "PATIENT_NAME" not in roles and sum(1 for v in vals if _looks_like_person_cell(v)) / n >= 0.6:
             roles[ci] = "PATIENT_NAME"
@@ -718,10 +731,14 @@ def extract_text_evidence(text: str, ev: RecordEvidence, mdy_hint: bool = False)
     folded = fold_digits(text)
 
     abha_spans: list[tuple[int, int]] = []
-    for m in _ABHA_NUM_RE.finditer(folded):
-        if not overlaps_protected(m.start(), m.end(), protected):
-            ev.abhas.add(re.sub(r"\D", "", m.group(0)))
-            abha_spans.append((m.start(), m.end()))
+    for rx in (_ABHA_NUM_RE, _ABHA_ANCHORED_RE):
+        for m in rx.finditer(folded):
+            gs, ge = (m.start(1), m.end(1)) if rx is _ABHA_ANCHORED_RE else (m.start(), m.end())
+            if not overlaps_protected(gs, ge, protected):
+                d_ab = re.sub(r"\D", "", m.group(1) if rx is _ABHA_ANCHORED_RE else m.group(0))
+                if len(d_ab) == 14:
+                    ev.abhas.add(d_ab)
+                    abha_spans.append((gs, ge))
     for m in _ABHA_ADDR_RE.finditer(text):
         ev.emails.add(m.group(0).lower())
     for m in _EMAIL_RE.finditer(text):
@@ -1465,11 +1482,17 @@ class TextScrubber:
 
     def _apply_replacements(self, text: str, reps: list[tuple[int, int, str]], protected: list[tuple[int, int, str]]) -> str:
         """Apply non-overlapping span replacements sorted by start, longest-first."""
-        valid = [
-            (s, e, rep)
-            for s, e, rep in reps
-            if 0 <= s < e <= len(text) and not overlaps_protected(s, e, protected)
-        ]
+        valid: list[tuple[int, int, str]] = []
+        for s, e, rep in reps:
+            if not (0 <= s < e <= len(text)):
+                continue
+            # If a candidate starts strictly before a protected span and bleeds into it, trim before protected
+            for ps, pe, _ in protected:
+                if s < ps < e:
+                    e = len(text[:ps].rstrip(" \t"))
+                    break
+            if s < e and any(c.isalnum() for c in text[s:e]) and not overlaps_protected(s, e, protected):
+                valid.append((s, e, rep))
         if not valid:
             return text
         valid.sort(key=lambda x: (x[0], -(x[1] - x[0])))
@@ -1542,9 +1565,13 @@ class TextScrubber:
 
         # 1. Direct identifiers
         abha_spans: list[tuple[int, int]] = []
-        for m in _ABHA_NUM_RE.finditer(folded):
-            reps.append((m.start(), m.end(), "[ABHA]"))
-            abha_spans.append((m.start(), m.end()))
+        for rx in (_ABHA_NUM_RE, _ABHA_ANCHORED_RE):
+            for m in rx.finditer(folded):
+                gs, ge = (m.start(1), m.end(1)) if rx is _ABHA_ANCHORED_RE else (m.start(), m.end())
+                d_ab = re.sub(r"\D", "", m.group(1) if rx is _ABHA_ANCHORED_RE else m.group(0))
+                if len(d_ab) == 14:
+                    reps.append((gs, ge, "[ABHA]"))
+                    abha_spans.append((gs, ge))
         for m in _ABHA_ADDR_RE.finditer(text):
             reps.append((m.start(), m.end(), "[ABHA_ADDR]"))
         for m in _EMAIL_RE.finditer(text):
@@ -1698,8 +1725,30 @@ class TextScrubber:
 
         # 7. Classical ML name classifier sweep (catches unseen names & planted canaries)
         geo_words = frozenset(self.lex.districts_norm | self.lex.tehsils_norm | self.lex.districts_deva)
+        doc_person_tokens: set[str] = set()
         for s, e, _script in self.ner.predict_name_spans(text, protected, non_person_words=geo_words):
             reps.append((s, e, "[NAME]"))
+            span_toks = canonicalize_name_tokens(text[s:e], drop_honorifics=True)
+            if len(span_toks) >= 2:
+                for tok in span_toks:
+                    if len(tok) >= 4 and tok not in CLINICAL_AND_COMMON_WORDS and tok not in geo_words:
+                        doc_person_tokens.add(tok)
+
+        # Document-local single-token repeat sweep (catches abbreviated repeats like "Entity: Raghav" after "Raghav Mehta")
+        if doc_person_tokens:
+            for m in re.finditer(r"\b[A-Z][a-z]{3,20}\b", text):
+                if overlaps_protected(m.start(), m.end(), protected):
+                    continue
+                low = normalize_for_match(m.group(0))
+                if low in doc_person_tokens and low not in CLINICAL_AND_COMMON_WORDS and low not in geo_words:
+                    reps.append((m.start(), m.end(), "[NAME]"))
+            if has_devanagari(text):
+                for m in re.finditer(r"[\u0900-\u097f]{2,20}", text):
+                    if overlaps_protected(m.start(), m.end(), protected):
+                        continue
+                    lat_toks = canonicalize_name_tokens(m.group(0), drop_honorifics=True)
+                    if lat_toks and lat_toks[0] in doc_person_tokens:
+                        reps.append((m.start(), m.end(), "[NAME]"))
 
         return self._apply_replacements(text, reps, protected)
 

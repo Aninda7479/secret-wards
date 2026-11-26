@@ -373,6 +373,94 @@ class TestChaosGeneralization(unittest.TestCase):
             self.assertEqual(p_csv, p_en)
             self.assertEqual(p_csv, p_hi)
 
+    def test_non91_abha_digit_hex_co_boundary_prose_col_and_asha(self) -> None:
+        """Verify non-91 ABHA prefixes, pure-digit hex, C/O boundaries, doc-local repeats, and ASHA traps."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inp = root / "in"
+            out = root / "out"
+            (inp / "reg").mkdir(parents=True)
+            (inp / "notes").mkdir(parents=True)
+            (inp / "fhir").mkdir(parents=True)
+
+            # Clinical prose TSV column containing "C/O chest pain" must NOT be misclassified as RELATIVE_NAME
+            (inp / "reg" / "stays.tsv").write_bytes(
+                (
+                    "mrn\tperson_title\tgender\tadmission_dt\tdischarge_dt\tclinical_summary\n"
+                    "KRN/2026/001\tZoya Siddiqui\tF\t10-Jan-2026\t14-Jan-2026\t"
+                    "Dr. Priya Nair saw patient. C/O chest pain. Tab Metformin 500mg BD x 5 days. 1-0-1. Ward 4B.\n"
+                ).encode("utf-16")
+            )
+            # Non-91 ABHA + pure-digit hex ("9811223344") + double-space field repeat + ASHA trap
+            (inp / "notes" / "obs.txt").write_text(
+                "Patient: \\u005a\\u006f\\u0079\\u0061 \\u0053\\u0069\\u0064\\u0064\\u0069\\u0071\\u0075\\u0069\n"
+                "Alt: R%61g%68%61v%20Mehta  Entity: &#82;&#97;&#103;&#104;&#97;&#118;\n"
+                "ABHA: 27-4455-6677-8899\n"
+                "HexContact: 39383131323233333434\n"
+                "Referred by ASHA worker. Parkinson's disease.\n",
+                encoding="utf-8",
+            )
+            # FHIR bundle with "Patient: Zoya Siddiqui C/O fever" and alphanumeric canary in base64
+            b64 = base64.b64encode(b"Patient CanaryZ99 Alpha phone 9988776655").decode("ascii")
+            bundle = {
+                "resourceType": "Bundle",
+                "type": "document",
+                "entry": [
+                    {
+                        "fullUrl": "urn:uuid:comp-1",
+                        "resource": {
+                            "resourceType": "Composition",
+                            "id": "comp-1",
+                            "status": "final",
+                            "type": {"text": "Discharge"},
+                            "subject": {"reference": "urn:uuid:pat-1", "display": "Zoya Siddiqui"},
+                            "section": [{
+                                "title": "Clinical",
+                                "text": {
+                                    "status": "generated",
+                                    "div": '<div xmlns="http://www.w3.org/1999/xhtml">Patient: Zoya Siddiqui C/O fever</div>',
+                                },
+                            }],
+                        },
+                    },
+                    {
+                        "fullUrl": "urn:uuid:pat-1",
+                        "resource": {"resourceType": "Patient", "id": "pat-1", "name": [{"text": "Zoya Siddiqui"}], "birthDate": "1974-02-19"},
+                    },
+                    {
+                        "fullUrl": "urn:uuid:dr-1",
+                        "resource": {"resourceType": "DiagnosticReport", "id": "dr-1", "status": "final", "presentedForm": [{"contentType": "text/plain", "data": b64}]},
+                    },
+                ],
+            }
+            (inp / "fhir" / "b1.json").write_text(json.dumps(bundle), encoding="utf-8")
+
+            policy = load_policy(Path(__file__).resolve().parents[1] / "config" / "policy.yaml")
+            run_pipeline(inp, out, policy, b"edge-chaos-secret")
+
+            san = out / "sanitized"
+            all_parts = [p.read_text(encoding="utf-8") for p in san.rglob("*") if p.is_file()]
+            fb = json.loads((san / "fhir" / "b1.json").read_text(encoding="utf-8"))
+            att_b64 = fb["entry"][2]["resource"]["presentedForm"][0]["data"]
+            all_parts.append(base64.b64decode(att_b64 + "===").decode("utf-8", errors="ignore"))
+            joined = "\n".join(all_parts)
+
+            for tok in ("Siddiqui", "Raghav", "CanaryZ99", "9988776655", "39383131323233333434", "27-4455-6677-8899", "KRN/2026/001"):
+                self.assertNotIn(tok, joined, msg=f"Leaked edge chaos token: {tok}")
+
+            stays = (san / "reg" / "stays.tsv").read_text(encoding="utf-8")
+            self.assertIn("Dr. Priya Nair", stays)
+            self.assertIn("C/O chest pain", stays)
+            self.assertIn("Metformin 500mg", stays)
+            self.assertIn("1-0-1", stays)
+            self.assertIn("Ward 4B", stays)
+
+            obs = (san / "notes" / "obs.txt").read_text(encoding="utf-8")
+            self.assertIn("ABHA: [ABHA]", obs)
+            self.assertIn("Referred by ASHA worker", obs)
+            self.assertIn("Parkinson's disease", obs)
+            self.assertIn("C/O fever", json.dumps(fb))
+
 
 if __name__ == "__main__":
     unittest.main()
