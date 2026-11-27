@@ -1,7 +1,21 @@
+# Environments & secrets
 .venv/
+.env
+
+# Python bytecode & caches
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Local practice runs & copied kit assets (SPEC.md §8)
 my_output*/
-out/
+out*/
+output*/
+dev/
 *.log
 
+# OS / IDE metadata
+.DS_Store
+Thumbs.db

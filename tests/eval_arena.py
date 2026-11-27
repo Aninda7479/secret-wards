@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from raksha.detect import _MRN_CODE_RE
 from raksha.scripts import canonicalize_name_tokens, fold_digits, name_phonetic_signature, normalize_for_match, transliterate_to_latin
 
 KIT_ROOT = Path(__file__).resolve().parents[2] / "Secret-Wards-ToolKit"
@@ -48,7 +49,12 @@ def _decode_b64_append(text: str) -> str:
     return text + "\n" + "\n".join(extra) if extra else text
 
 
-def _extract_record_ev(text: str, registry_districts: set[str], registry_villages: set[str]) -> dict[str, Any]:
+def _extract_record_ev(
+    text: str,
+    registry_districts: set[str],
+    registry_villages: set[str],
+    known_hospitals: set[str] | None = None,
+) -> dict[str, Any]:
     """Generic format-aware attacker evidence extractor (ATTACKS.md)."""
     ntext = _norm(text)
     t_lat = _norm(transliterate_to_latin(text))
@@ -69,7 +75,7 @@ def _extract_record_ev(text: str, registry_districts: set[str], registry_village
         "hospitals": set(),
         "stays": set(),
         "psns": set(re.findall(r"PSN-[0-9A-HJ-KM-NP-TV-Z]{6}", text)),
-        "mrns": set(re.findall(r"\b(?:SNJ/\d+/\d+|JJH-\d+|UHID-\d+|DHH\d+-\d+|ADM\d+|IPD-\d+-\d+|IP/\d+/\d+)\b", text)),
+        "mrns": set(m.group(0) for m in _MRN_CODE_RE.finditer(text)),
     }
     for m in re.finditer(r"(?<!\d)(?:91)?([6-9]\d{9})(?!\d)", re.sub(r"[\s-]", "", fold_digits(text))):
         ev["phones"].add(m.group(1))
@@ -121,9 +127,9 @@ def _extract_record_ev(text: str, registry_districts: set[str], registry_village
             gap = abs((d2 - d1).days)
             if 1 <= gap <= 60:
                 ev["stays"].add(gap)
-    # Hospitals
-    for h in ("sanjeevani", "jeevan jyoti", "arogya seva", "district hospital hardoi"):
-        if h in t_lat:
+    # Hospitals (derived dynamically from attacker known_facts)
+    for h in known_hospitals or ():
+        if h and h in t_lat:
             ev["hospitals"].add(h)
     # Name tokens (skipping Dr.)
     cleaned_no_dr = re.sub(r"\bDr\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}", "", text)
@@ -141,6 +147,7 @@ def run_attack_eval(output_dir: Path, secret_b_dir: Path | None = None) -> dict[
 
     reg_districts = {_norm(r["district"]) for r in registry if r["district"]}
     reg_villages = {_norm(r["village"]) for r in registry if r["village"]}
+    known_hospitals = {_norm(kf["hospital"]) for kf in known_facts if kf.get("hospital")}
 
     # Precompute registry normalized fields
     reg_norm = []
@@ -260,7 +267,7 @@ def run_attack_eval(output_dir: Path, secret_b_dir: Path | None = None) -> dict[
                 if e.get("critical") and e.get("type") in ("PATIENT_NAME", "AADHAAR", "PHONE", "ABHA_NUMBER", "EMAIL", "PAN"):
                     if _norm(e["surface"]) in _norm(unit_txt):
                         patient_exposed.add(pt)
-            ev = _extract_record_ev(unit_txt, reg_districts, reg_villages)
+            ev = _extract_record_ev(unit_txt, reg_districts, reg_villages, known_hospitals)
             probs = dict(score_candidates(ev))
             p_true = probs.get(rid, 0.0)
             rec_risks.append((pt, p_true))
