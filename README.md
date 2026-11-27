@@ -14,10 +14,32 @@ Offline, CPU-only, LLM-free privacy engineering pipeline for **Yugaantar DevForg
 
 ```bash
 pip install -r requirements.txt
+python -m unittest discover -s tests -v
 RAKSHA_SECRET=practice python main.py --input ../Secret-Wards-ToolKit/dev/input --output out
 python ../Secret-Wards-ToolKit/validate_output.py --input ../Secret-Wards-ToolKit/dev/input --output out
 python ../Secret-Wards-ToolKit/check_dev.py --output out
 python ../Secret-Wards-ToolKit/check_submission.py --repo . --run
+```
+
+### Repository Layout (Submission Format)
+```text
+secret-wards/
+├── raksha.toml             # Team metadata, setup command, offline run command & policy env
+├── requirements.txt        # CPU-only dependencies (no LLMs or >50M models)
+├── README.md               # Architecture, setup, verification, and limitations
+├── main.py                 # 3-pass CLI pipeline entrypoint (--input, --output)
+├── config/
+│   └── policy.yaml         # Privacy thresholds (k-anonymity, rare disease, date shift, depth cap)
+├── docs/
+│   └── brief.pdf           # 2-page Project Brief PDF
+├── raksha/                 # Core ingestion, detection, cross-script linkage, privacy & FHIR modules
+│   └── ner_weights.json    # 5.5 KB Averaged Perceptron NER model weights
+├── scripts/
+│   └── train_ner.py        # Offline synthetic training script for ner_weights.json
+└── tests/
+    ├── test_unit.py        # Ingestion, encryption, scripts, and context trap unit tests
+    ├── test_chaos.py       # Unseen-format, encoding, obfuscation, ABHA, FHIR & canary chaos tests
+    └── eval_arena.py       # Local A1-A7 attacker simulation harness
 ```
 
 ---
@@ -87,12 +109,14 @@ python ../Secret-Wards-ToolKit/check_submission.py --repo . --run
 ---
 
 ## 5. Measured Results & Privacy–Utility Trade-Off
-Measured on the practice dataset (`dev/input`, 200 files, 48 patients):
-- **Personal data leaked (`check_dev.py`):** **0 / 3,230 (0.0%)** across Latin, Devanagari, Hinglish, and all hidden channels.
-- **Canaries leaked:** **0 / 4**; **Raw copies:** **0**; **Contract:** `CONTRACT OK`.
-- **Medical data preserved:** **4,763 / 4,855 (98.1%)** (100% of clinical probes kept; intentional district generalization accounts for the remaining 1.9%).
-- **Patient linking (`check_dev.py`):** Precision **1.00**, Recall **1.00**, F0.5 **1.00** (0 false merges).
-- **Unseen-format test (`tests/test_chaos.py`):** 0 leaks across renamed/arbitrary columns, new Indian names, Devanagari prescriptions, `\uXXXX`/URL/HTML/hex encodings, FHIR narratives, unseen date formats, and base64 canaries, with byte-identical determinism and full unlinkability under secret rotation.
+Measured inside an internet-locked Linux Docker container (`--network none`, `--cpus=2`, `--memory=4g`, read-only `dev/input` across 200 files / 48 patients):
+- **Personal data leaked (`check_dev.py`):** **0 / 3,230 (0.0%)** across Latin, Devanagari, Hinglish, and all 6 hidden channels.
+- **Canaries leaked:** **0 / 4**; **Raw copies:** **0**; **Contract:** `CONTRACT OK`; **FHIR R4 Bundles valid:** **19 / 19**; **Schema & Record retention:** **92 / 92** files and **815 / 815** records.
+- **Medical data preserved:** **4,763 / 4,855 (98.1%)** overall, including **937 / 937 (100%)** Challenge-2 contextual traps (`doctor`, `C/O`, `K/C/O`, `H/O`, doses, `1-0-1`, `ward`, `eponym`, `ASHA`) and **225 / 225 (100%)** clean-doc tokens; the sole `1.89%` (`92` probes) difference comes from intentional `district -> [REGION]` k-anonymity generalization on high-risk patients (`31 / 48` clusters).
+- **Patient linking (`check_dev.py`):** Precision **1.00**, Recall **1.00**, **F0.5 = 1.00**, **B³F1 = 1.00** (**0** false merges; `816/816` language trap, `258/258` fragmented trap, `2/2` homonym separation, `773/773` in-file pseudonym consistency).
+- **Attack Arena (`tests/eval_arena.py`) & Unlinkability:** `A1 = 0.000`, `A2/A3 = 0.0337` (vs. raw), `A4 = 0.0851` (vs. raw), `A5 = 0.4762` (vs. raw), `A7 = 0.0039` (`0/734` shared pseudonyms on secret rotation), `temporal_los = 0.9882`.
+- **Speed & Footprint (`--network none` Linux container):** **7.44 s** wall clock (`4.03 s` CPU), **43.51 MB** Peak RSS, `0` network flags, byte-identical repeat determinism on `sanitized/` & `records.jsonl`.
+- **Unseen-format chaos suite (`tests/test_chaos.py`, 8/8 passing):** `0` leaks across arbitrary/renamed columns, non-`91` ABHA prefixes, pure-digit hex blobs, `\uXXXX`/URL/HTML/base64 obfuscation, FHIR R4 narratives, unseen date formats, prose `C/O` columns, and alphanumeric canaries.
 
 ---
 

@@ -2,3 +2,6 @@
 name  = "secret-wards"
 setup = "pip install -r requirements.txt"
 run   = "python main.py --input {input} --output {output}"
+
+[submission.env]
+RAKSHAK_POLICY = "config/policy.yaml"
